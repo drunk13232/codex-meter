@@ -1,0 +1,28 @@
+# Local usage, session metadata and instance URLs
+.meter/
+.codex/
+.omx/
+logs/
+*.sqlite*
+*.db
+*.db-*
+*.jsonl
+*.jsonl.zst
+*.url
+*.log
+.env
+.env.*
+
+# Builds, test output and generated exports
+build/
+dist/
+*.exe
+tests/output/
+*.csv
+node_modules/
+__pycache__/
+*.py[cod]
+.venv/
+*.tmp
+Thumbs.db
+.DS_Store

@@ -1,0 +1,163 @@
+// The browser only receives per-hour, per-session and per-model aggregates.
+export const pad = n => String(n).padStart(2,'0')
+export function iso(d=new Date()) {
+  return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`
+}
+export const date = day => new Date(day + 'T12:00:00')
+export const shift = (day,n) => {const d=date(day); d.setDate(d.getDate()+n);return iso(d)}
+export const days = (a,b) => Math.round((date(b)-date(a))/86400000)+1
+export function parseKey(n){
+  const k = String(n)
+  return k.slice(0,4)+'-'+k.slice(4,6)+'-'+k.slice(6,8)
+}
+export function decode(data){
+  const projects = data.projects.map((name,i)=>({name,i,label:name.split('/').filter(Boolean).pop()||name}))
+  const counts = new Map()
+  for(const p of projects) counts.set(p.label,(counts.get(p.label)||0)+1)
+  for(const p of projects) if(counts.get(p.label)>1) p.label=p.name.split('/').slice(-2).join('/')+' · '+(p.i+1)
+  data.projects=projects
+  let first=iso()
+  data.chats??={}
+  for(const [id,[key,title,resolved]] of Object.entries(data.chats)){
+    data.chats[id]={id:+id,key,title,resolved}
+  }
+  for(const [id,s] of Object.entries(data.sessions)){
+    const [key,title,project,kind,archived,chat=+id]=s
+    const group=data.chats[chat]??={id:chat,key,title,resolved:!kind}
+    if(!kind&&!group.title&&title)group.title=title
+    data.sessions[id]={id:+id,key,title:title||`会话 · ${key.slice(-8)}`,project,kind,archived,chat}
+  }
+  const weekdays=new Map()
+  data.rows=data.rows.map(([fid,time,mi,input,cache,output,reason,total,writes,count,peak,start,end])=>{
+    const s=data.sessions[fid],day=parseKey(time)
+    if(day<first)first=day
+    if(!weekdays.has(day))weekdays.set(day,(date(day).getDay()+6)%7)
+    const fresh=Math.max(0,input-cache)
+    return {fid,day,hour:time%100,weekday:weekdays.get(day),mi,pi:s.project,kind:s.kind,
+      chat:s.chat,archived:s.archived,input,cache,fresh,output,net:fresh+output,reason,total,writes,count,peak,start,end}
+  })
+  data.first=first
+  return data
+}
+export function period(f,first,today=iso()){
+  let from=today,to=today
+  switch(f.range){
+    case 'yesterday':from=to=shift(today,-1);break
+    case '7':case '30':case '90': from=shift(today,1-Number(f.range));break
+    case 'month':from=today.slice(0,8)+'01';break
+    case 'all':from=first;break
+    case 'custom':from=f.from;to=f.to;break
+  }
+  return {from,to,length:days(from,to)}
+}
+export function blank(key){
+  return {key,total:0,input:0,fresh:0,cache:0,writes:0,output:0,reason:0,net:0,hit:0,count:0,peak:0,
+          cost:0,priced:0,active:0,avg:0,start:Infinity,end:0,ids:new Set(),models:new Set()}
+}
+function credit(g,r,rate){
+  g.total+=r.total
+  g.input+=r.input
+  g.cache+=r.cache
+  g.writes+=r.writes
+  g.output+=r.output
+  g.reason+=r.reason
+  g.count+=r.count
+  g.peak=Math.max(g.peak,r.peak)
+  g.fresh+=r.fresh
+  g.net+=r.net
+  g.hit=g.input?100*g.cache/g.input:0
+  g.start=Math.min(g.start,r.start)
+  g.end=Math.max(g.end,r.end)
+  g.ids.add(r.fid)
+  g.models.add(r.mi)
+  g.active=g.ids.size
+  g.avg=g.count?g.total/g.count:0
+  if(rate){
+    g.cost+=(r.fresh*rate[0]+r.cache*rate[1]+r.output*rate[2])/1e6
+    g.priced+=r.total
+  }
+}
+function group(map,key,r,rate){
+  if(!map.has(key))map.set(key,blank(key))
+  credit(map.get(key),r,rate)
+}
+export function analyze(data,filters,prefs,today=iso()){
+  const {from,to,length}=period(filters,data.first,today)
+  const prior=shift(from,-length)
+  const total=blank(),prev=blank(),month=blank()
+  const byProject=new Map(),byModel=new Map(),bySession=new Map(),byDay=new Map(),byChat=new Map()
+  const rows=[],calendar=new Map(),lastRows=[],roles=[blank(0),blank(1),blank(2)]
+  const rates=data.models.map(m=>Object.hasOwn(prefs.rates,m)?prefs.rates[m]:null)
+  const monthStart=today.slice(0,8)+'01'
+  for(const r of data.rows){
+    const rate=rates[r.mi]
+    if(r.day>=monthStart && r.day<=today)credit(month,r,rate)
+    if(filters.project&&data.projects[r.pi].name!==filters.project ||
+       filters.model&&data.models[r.mi]!==filters.model ||
+       filters.kind!=='' && r.kind!==Number(filters.kind) ||
+       filters.archive!=='' && r.archived!==Boolean(+filters.archive))continue
+    if(r.day<prior||r.day>to)continue
+    if(r.day<from){
+      credit(prev,r,rate)
+      lastRows.push(r)
+      continue
+    }
+    rows.push(r)
+    credit(total,r,rate)
+    credit(roles[r.kind],r,rate)
+    group(byChat,r.chat,r,rate)
+    group(byProject,r.pi,r,rate)
+    group(byModel,r.mi,r,rate)
+    group(bySession,r.fid,r,rate)
+    group(byDay,r.day,r,rate)
+    group(calendar,r.weekday*24+r.hour,r,rate)
+  }
+  for(const g of byChat.values()){
+    g.parts=[0,0,0]
+    g.partsNet=[0,0,0]
+    g.projects=new Set()
+    for(const fid of g.ids){
+      const s=data.sessions[fid],v=bySession.get(fid)
+      g.parts[s.kind]+=v.total
+      g.partsNet[s.kind]+=v.net
+      g.projects.add(s.project)
+    }
+  }
+  const sorted=map=>[...map.values()].sort((a,b)=>b.total-a.total)
+  return {from,to,length,prior,total,prev,month,rows,lastRows,calendar,byDay,bySession,byChat,roles,
+          projects:sorted(byProject),models:sorted(byModel),sessions:sorted(bySession),chats:sorted(byChat)}
+}
+export function buckets(a,step,previous=false){
+  const cache=a.buckets??=new Map(),cacheKey=step+previous
+  if(cache.has(cacheKey))return cache.get(cacheKey)
+  const map=new Map(),dayKeys=new Map()
+  const from=previous?a.prior:a.from, n=a.length
+  let weekStart=from
+  for(let i=0;i<n;i++){
+    const day=shift(from,i)
+    if(i%7===0)weekStart=day
+    const base=step==='week'?weekStart:step==='month'?day.slice(0,7):day
+    dayKeys.set(day,base)
+    for(let j=0;j<(step==='hour'?24:1);j++){
+      const k=step==='hour'?day+' '+pad(j)+':00':base
+      if(!map.has(k))map.set(k,step==='day'&&!previous&&a.byDay.has(k)?a.byDay.get(k):blank(k))
+    }
+  }
+  if(step!=='day'||previous){
+    for(const r of previous?a.lastRows:a.rows){
+      const key=step==='hour'?r.day+' '+pad(r.hour)+':00':dayKeys.get(r.day)
+      credit(map.get(key),r,null)
+    }
+  }
+  const result=[...map.values()]
+  cache.set(cacheKey,result)
+  return result
+}
+export function csv(rows){
+  function field(v){
+    let s=String(v??'')
+    if(typeof v==='string' && /^[\s\u0000-\u001f]*[=+\-@＝＋－＠]/.test(s))s="'"+s
+    return '"'+s.replaceAll('"','""')+'"'
+  }
+  return '\ufeff'+rows.map(row=>row.map(field).join(',')).join('\r\n')
+}
