@@ -151,14 +151,16 @@ class TestIndex(unittest.TestCase):
 
     def test_orb_calendar_and_aggregates(self):
         day = datetime(2026, 12, 28).date()
-        self.assertEqual(snapshot(self.index, day), dict(today=0, net=0, month=0, hit=None, limitAt=0))
+        empty=dict(fresh=0,cached=0,output=0,reasoning=0,count=0,sessions=0,peak=0,last=0)
+        self.assertEqual(snapshot(self.index, day), dict(today=0, net=0, month=0, hit=None, limitAt=0,dayDetail=empty))
         with closing(connect(self.index.db)) as c:
             for h,inp,cache,out in [(2026113023,999,0,1),(2026120100,100,0,3),
                                     (2026122800,20,12,3),(2026122823,80,8,7),(2026122900,120,60,30)]:
                 c.execute("INSERT INTO hours VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                           (1,h,"private-model",inp,cache,out,0,inp+out,0,1,inp+out,0,0))
             c.commit()
-        self.assertEqual(snapshot(self.index, day), dict(today=110,net=90,month=213,hit=20,limitAt=0))
+        expected=dict(fresh=80,cached=20,output=10,reasoning=0,count=2,sessions=1,peak=87,last=0)
+        self.assertEqual(snapshot(self.index, day), dict(today=110,net=90,month=213,hit=20,limitAt=0,dayDetail=expected))
         self.assertEqual(snapshot(self.index, day+timedelta(days=1))["month"],363)
         self.assertEqual(snapshot(self.index, datetime(2027,1,1).date())["month"],0)
 
@@ -177,9 +179,22 @@ class TestIndex(unittest.TestCase):
                            limits={name:dict(at=stamp,windows=[[35+i,300,12345],[81,10080,67890],[0,60,0]])})
                 c.execute("INSERT INTO files(name,state) VALUES(?,?)",(name,json.dumps(state)))
             c.commit()
+        detail=dict(fresh=25,cached=75,output=8,reasoning=0,count=1,sessions=1,peak=108,
+                    last=int(NOW.timestamp()*1000)+1000)
         self.assertEqual(snapshot(self.index,NOW.date()),
                          dict(today=108,net=33,month=108,hit=75,limitAt=first["limitAt"]+1000,
+                              dayDetail=detail,
                               shortUsed=35,shortReset=12345,weekUsed=81,weekReset=67890))
+
+    def test_orb_today_details_multiple_sessions(self):
+        self.f.write_bytes(self.meta+self.ctx+record("a",usage(120,30,20,6),usage(120,30,20,6)))
+        (self.root/"other.jsonl").write_bytes(line("session_meta",dict(id="b"))+
+            record("b",usage(80,20,10,4),usage(80,20,10,4),sec=4))
+        self.scan()
+        data=snapshot(self.index,NOW.date())
+        self.assertEqual(data["dayDetail"],dict(fresh=150,cached=50,output=30,reasoning=10,
+                         count=2,sessions=2,peak=140,last=int(NOW.timestamp()*1000)+4000))
+        self.assertEqual((data["today"],data["net"]),(230,180))
 
     def ranking(self, rows):
         with closing(connect(self.index.db)) as c:

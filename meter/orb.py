@@ -85,16 +85,19 @@ def snapshot(index, today, recent=None):
         db.execute("BEGIN")
         if recent is not None:
             recent.load(db)
-        month, total, net, inp, cached = db.execute("""
+        month, total, fresh, inp, cached, out, reason, count, active, peak, last = db.execute("""
             SELECT sum(total), sum(total) FILTER (WHERE hour>=?1),
-                   sum(max(0,inp-cache)+out) FILTER (WHERE hour>=?1),
-                   sum(inp) FILTER (WHERE hour>=?1), sum(cache) FILTER (WHERE hour>=?1)
+                   sum(max(0,inp-cache)) FILTER (WHERE hour>=?1),
+                   sum(inp) FILTER (WHERE hour>=?1), sum(cache) FILTER (WHERE hour>=?1),
+                   sum(out) FILTER (WHERE hour>=?1), sum(reason) FILTER (WHERE hour>=?1),
+                   sum(n) FILTER (WHERE hour>=?1), count(DISTINCT fid) FILTER (WHERE hour>=?1),
+                   max(peak) FILTER (WHERE hour>=?1), max(last) FILTER (WHERE hour>=?1)
             FROM hours WHERE hour>=?2 AND hour<?3""", (start, first, start+100)).fetchone()
-        for fid, name, raw, count in db.execute("SELECT fid,name,state,count FROM files ORDER BY fid"):
+        for fid, name, raw, file_count in db.execute("SELECT fid,name,state,count FROM files ORDER BY fid"):
             state = _metadata(raw)
             if len(timer)>2:
                 records[fid] = (state.get("sid") or name,state.get("sub"),state.get("links", ("","")))
-                if count:
+                if file_count:
                     sessions[fid] = []
                 if state.get("sub") and "links" not in state:
                     pending = True
@@ -103,7 +106,9 @@ def snapshot(index, today, recent=None):
                 latest = limit
         if timer:
             measured = measured_usage(db, timer, recent.since, records, sessions, pending)
-    data = dict(today=total or 0, net=net or 0, month=month or 0,
+    detail = dict(fresh=fresh or 0,cached=cached or 0,output=out or 0,reasoning=reason or 0,
+                  count=count or 0,sessions=active,peak=peak or 0,last=last or 0)
+    data = dict(today=total or 0, net=(fresh or 0)+(out or 0), month=month or 0, dayDetail=detail,
                 hit=round(100*cached/inp, 2) if inp else None, limitAt=latest.get("at", 0))
     if timer:
         data["meterTotal"] = measured

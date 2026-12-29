@@ -14,10 +14,22 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("Codex Meter · 悬浮球")]
-[assembly: System.Reflection.AssemblyVersion("1.9.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.9.1.0")]
+
+sealed class DayDetail {
+    public long fresh { get; set; }
+    public long cached { get; set; }
+    public long output { get; set; }
+    public long reasoning { get; set; }
+    public long count { get; set; }
+    public long sessions { get; set; }
+    public long peak { get; set; }
+    public long last { get; set; }
+}
 
 sealed class Stats {
     public long today { get; set; }
+    public DayDetail dayDetail { get; set; }
     public long net { get; set; }
     public long month { get; set; }
     public long[] trend { get; set; }
@@ -130,10 +142,10 @@ sealed class Options {
 }
 
 // Both live mode and the rendering checks use this same transparent artwork.
-enum CardAction { None, Meter, Refresh, Hold, Return }
+enum CardAction { None, Meter, Refresh, Details, Collapse }
 
 sealed class CardState {
-    public bool held, waiting;
+    public bool details, waiting;
     public string notice;
     public CardAction hot;
     public int bar=-1;
@@ -350,8 +362,8 @@ static class OrbArt {
                disabled?baseColor:s.Running?Color.FromArgb(110,57,77):Color.FromArgb(89,96,218),
                disabled?Muted:s.Running?Color.FromArgb(255,207,211):White);
         Button(g,ui,CardAction.Refresh,s.busy?"更新中":"刷新",baseColor,Muted);
-        Button(g,ui,CardAction.Hold,ui.held?"取消固定":"固定卡片",ui.held?Color.FromArgb(31,81,89):baseColor,ui.held?Mint:White);
-        Button(g,ui,CardAction.Return,"返回面板",baseColor,White);
+        Button(g,ui,CardAction.Details,ui.details?"用量总览":"今日明细",Color.FromArgb(31,81,89),Mint);
+        Button(g,ui,CardAction.Collapse,"收起小窗",baseColor,White);
     }
 
     static void Card(Graphics g, Stats s, Options o, long now, bool saved, CardState ui) {
@@ -360,6 +372,12 @@ static class OrbArt {
         Round(g,s.failed ? Amber : s.busy ? Color.CornflowerBlue : Mint,21,22,7,7,4);
         Text(g,"Codex Meter",36,25,112,15,White,true,StringAlignment.Near,true);
         Text(g,s.Status,150,26,128,11.5f,s.failed ? Amber : Muted,false,StringAlignment.Far);
+        if (ui.details) Detail(g,s);
+        else Overview(g,s,o,now,ui);
+        Controls(g,s,now,saved,ui);
+    }
+
+    static void Overview(Graphics g, Stats s, Options o, long now, CardState ui) {
         Trend(g,s,ui.bar);
         for (int i=0; i<4; i++) {
             Text(g,i==3 ? "今日缓存命中率" : Labels[i],21,160+i*21,104,12.5f,Muted,false,StringAlignment.Near);
@@ -371,7 +389,37 @@ static class OrbArt {
             Text(g,Stats.Clock(s.limitAt/1000,"MM/dd HH:mm")+" 快照",130,248,148,11,Muted,false,StringAlignment.Far);
         Quota(g,21,s,false,o.remaining,now);
         Quota(g,158,s,true,o.remaining,now);
-        Controls(g,s,now,saved,ui);
+    }
+
+    static void Detail(Graphics g, Stats s) {
+        var d=s.dayDetail;
+        if (d==null) {
+            Text(g,"今日明细暂不可用",20,160,260,13,Muted);
+            return;
+        }
+        Round(g,Color.FromArgb(38,49,88),14,44,272,76,12);
+        Text(g,"今日总 Token",25,60,120,12,Muted,false,StringAlignment.Near);
+        Text(g,d.count.ToString("N0",Inv)+" 条记录",145,60,130,11.5f,Muted,false,StringAlignment.Far);
+        Text(g,Exact(s,0),25,82,250,22,White,true,StringAlignment.Near,true);
+        Color[] palette={Color.FromArgb(143,152,255),Mint,Amber};
+        string[] labels={"未缓存输入","缓存输入","输出","其中推理输出","活跃会话","单次峰值","最近一条用量"};
+        long[] values={d.fresh,d.cached,d.output,d.reasoning,d.sessions,d.peak};
+        double parts=(double)d.fresh+d.cached+d.output;
+        float x=25;
+        Round(g,Color.FromArgb(55,66,97),25,102,250,6,3);
+        if (parts>0) for (int i=0;i<3;i++) {
+            float w=(float)(250*values[i]/parts);
+            if (w>0) Round(g,palette[i],x,102,w,6,1.5f);
+            x+=w;
+        }
+        for (int i=0;i<labels.Length;i++) {
+            int y=137+i*23+(i>=4?10:0);
+            if (i<3) Round(g,palette[i],22,y-3,6,6,3);
+            string value=i==6 ? (d.last==0?"—":Stats.Clock(d.last/1000,"HH:mm:ss")) : values[i].ToString("N0",Inv);
+            Text(g,labels[i],i==3?48:i<3?36:22,y,104,i==3?11.5f:12.5f,Muted,false,StringAlignment.Near);
+            Text(g,value,127,y,151,14,i==3?Muted:White,true,StringAlignment.Far,true);
+        }
+        Round(g,Color.FromArgb(61,72,101),21,222,257,1,0.5f);
     }
 
     public static Bitmap Paint(Stats s, Options options, Rectangle disc, Rectangle card, long now, bool saved,
@@ -570,7 +618,6 @@ sealed class OrbForm : Form {
     readonly Native.DashboardLink dashboard = new Native.DashboardLink();
     readonly ContextMenuStrip menu = new ContextMenuStrip();
     readonly System.Windows.Forms.Timer tick = new System.Windows.Forms.Timer { Interval=2000 };
-    readonly System.Windows.Forms.Timer hover = new System.Windows.Forms.Timer { Interval=260 };
     readonly System.Windows.Forms.Timer leave = new System.Windows.Forms.Timer { Interval=320 };
     readonly CardState ui=new CardState();
     readonly Stopwatch debounce=new Stopwatch();
@@ -578,8 +625,9 @@ sealed class OrbForm : Form {
     CardAction pressed;
     string pressedCommand;
     Stats stats;
-    Point anchor;
+    Point anchor, faceOffset;
     DragGesture drag;
+    bool dragFromFace;
     bool expanded, active, saved=true;
     Rectangle workArea;
     long lastPaint;
@@ -620,24 +668,16 @@ sealed class OrbForm : Form {
                 Render();
             Send("tick");
         };
-        hover.Tick += delegate {
-            hover.Stop();
-            if (drag==null && !menu.Visible && !expanded) { expanded=true; Render(); }
-        };
         leave.Tick += delegate {
             leave.Stop();
             if (drag!=null || menu.Visible) return;
-            active=false;
-            ui.bar=-1;
-            ui.hot=CardAction.None;
-            if (expanded || options.opacity!=0) { expanded=ui.held; Render(); }
+            PointerLeft();
         };
         menu.Opening += delegate(object sender, CancelEventArgs e) { PopulateMenu(); e.Cancel=false; };
         menu.Closed += delegate { if (!IsDisposed) leave.Start(); };
         ContextMenuStrip = menu;
         FormClosed += delegate {
             tick.Dispose();
-            hover.Dispose();
             leave.Dispose();
             menu.Dispose();
             Application.ExitThread();
@@ -658,6 +698,7 @@ sealed class OrbForm : Form {
         footprint=size;
         Placement p = Placement.At(anchor,footprint,lastScale,workArea,expanded);
         card=p.card;
+        faceOffset=p.disc.Location;
         lastPaint = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         using (var bitmap = OrbArt.Paint(stats,options,p.disc,p.card,lastPaint,saved,ui))
             Native.Present(Handle,bitmap,p.origin,options.Alpha(active || expanded || menu.Visible));
@@ -719,6 +760,21 @@ sealed class OrbForm : Form {
         Close();
     }
 
+    internal void TogglePanel() {
+        expanded=!expanded;
+        ui.bar=-1;
+        ui.hot=CardAction.None;
+        ui.details=false;
+        Render();
+    }
+
+    internal void PointerLeft() {
+        active=false;
+        ui.bar=-1;
+        ui.hot=CardAction.None;
+        if (expanded || options.opacity!=0) Render();
+    }
+
     internal void Command(CardAction action, string expected=null) {
         if (stats==null) return;
         switch (action) {
@@ -733,12 +789,12 @@ sealed class OrbForm : Form {
             case CardAction.Refresh:
                 if (!stats.busy) { ui.notice=null; Send("refresh"); }
                 break;
-            case CardAction.Hold:
-                ui.held=!ui.held;
-                expanded=ui.held || active;
+            case CardAction.Details:
+                ui.bar=-1;
+                ui.details=!ui.details;
                 break;
-            case CardAction.Return:
-                ReturnToDashboard();
+            case CardAction.Collapse:
+                if (expanded) TogglePanel();
                 return;
             default: return;
         }
@@ -746,15 +802,14 @@ sealed class OrbForm : Form {
     }
 
     internal void PopulateMenu() {
-        hover.Stop();
         leave.Stop();
-        if (expanded && !ui.held) { expanded=false; Render(); }
         while (menu.Items.Count > 0) {
             var item = menu.Items[0];
             menu.Items.RemoveAt(0);
             item.Dispose();
         }
-        menu.Items.Add("返回主面板",null,delegate { ReturnToDashboard(); });
+        // Returning to the dashboard is deliberately limited to the context menu.
+        menu.Items.Add("返回主界面",null,delegate { ReturnToDashboard(); });
         menu.Items.Add("立即刷新",null,delegate { Send("refresh"); });
         menu.Items.Add(new ToolStripSeparator());
         AddChoices("中心数字",OrbArt.Labels,options.metric,
@@ -783,7 +838,7 @@ sealed class OrbForm : Form {
                 Enabled=!stats.meterIssue && !ui.waiting };
             measure.Click+=delegate {Command(CardAction.Meter,expected);};
             menu.Items.Add(measure);
-            menu.Items.Add(ui.held?"取消固定卡片":"固定卡片",null,delegate {Command(CardAction.Hold);});
+            menu.Items.Add(expanded?"收起小窗":"展开小窗",null,delegate {TogglePanel();});
         }
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("关闭悬浮球",null,delegate { Close(); });
@@ -807,31 +862,32 @@ sealed class OrbForm : Form {
             active=true;
             if (options.opacity!=0) Render();
         }
-        if (drag==null && !menu.Visible) hover.Start();
     }
 
     protected override void OnMouseLeave(EventArgs e) {
         base.OnMouseLeave(e);
-        hover.Stop();
-        // Moving across the transparent shadow into the card briefly leaves the HWND.
         leave.Start();
     }
 
     protected override void OnMouseDown(MouseEventArgs e) {
         base.OnMouseDown(e);
-        hover.Stop();
         if (e.Button != MouseButtons.Left) return;
-        if (card.Contains(e.Location)) {
-            pressed=CardState.Hit(CardState.Local(card,e.Location));
+        Point local=CardState.Local(card,e.Location);
+        if (local.Y>=43) {
+            pressed=CardState.Hit(local);
             pressedCommand=stats.TimerCommand();
             Capture=true;
             return;
         }
-        drag=new DragGesture(PointToScreen(e.Location),anchor,footprint.Width);
+        BeginMove(PointToScreen(e.Location),local.Y<0);
+        Capture=true;
+    }
+
+    internal void BeginMove(Point pointer, bool face) {
+        drag=new DragGesture(pointer,anchor,footprint.Width);
+        dragFromFace=face;
         ui.bar=-1;
         ui.hot=CardAction.None;
-        Capture=true;
-        if (expanded) { expanded=false; Render(); }
     }
 
     protected override void OnMouseMove(MouseEventArgs e) {
@@ -839,12 +895,15 @@ sealed class OrbForm : Form {
         if (drag==null) {
             var local=CardState.Local(card,e.Location);
             var hot=CardState.Hit(local);
-            int bar=CardState.Bucket(local);
-            Cursor=local.X<0 || hot!=CardAction.None ? Cursors.Hand : Cursors.Default;
+            int bar=ui.details?-1:CardState.Bucket(local);
+            Cursor=local.X<0 || hot!=CardAction.None ? Cursors.Hand : local.Y<43 ? Cursors.SizeAll : Cursors.Default;
             if (hot!=ui.hot || bar!=ui.bar) { ui.hot=hot; ui.bar=bar; Render(); }
             return;
         }
-        Point pointer=PointToScreen(e.Location);
+        ContinueMove(PointToScreen(e.Location));
+    }
+
+    internal void ContinueMove(Point pointer) {
         Point next=drag.Move(pointer);
         if (drag.Moved) MoveFace(next,Screen.FromPoint(pointer).WorkingArea);
     }
@@ -853,13 +912,15 @@ sealed class OrbForm : Form {
         // Windows already owns the layered bitmap. Move it intact during the
         // gesture and render the latest data at the destination DPI on release.
         Point p=Placement.Clamp(next,area,footprint);
-        if (anchor!=p) Location=anchor=p;
+        if (anchor!=p) {
+            anchor=p;
+            Location=new Point(p.X-faceOffset.X,p.Y-faceOffset.Y);
+        }
     }
 
     internal void FinishMove() {
         var area=Screen.FromPoint(anchor).WorkingArea;
         options.edge=options.shape==0 ? Placement.Edge(anchor,area,footprint.Width,Native.Scale(Handle)) : 0;
-        expanded=ui.held;
         Render();
         Save();
         leave.Start();
@@ -876,11 +937,15 @@ sealed class OrbForm : Form {
                 Command(action,pressedCommand);
             return;
         }
+        EndMove();
+    }
+
+    internal void EndMove() {
         bool moved=drag.Moved;
         drag=null;
         Capture=false;
         if (moved) FinishMove();
-        else ReturnToDashboard();
+        else if (dragFromFace) TogglePanel();
     }
 
     protected override void OnMouseCaptureChanged(EventArgs e) {

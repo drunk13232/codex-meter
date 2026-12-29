@@ -40,8 +40,9 @@ static class OrbTests {
             Stats s=read();
             form.Apply(s);
             Check(!s.Running && !s.meterIssue,"initial state");
-            form.Command(CardAction.Hold);
-            Check(!form.Visible && form.Height>form.Width/2,"hidden pinned card");
+            form.BeginMove(new Point(80,120),true);
+            form.EndMove();
+            Check(!form.Visible && form.Height>form.Width/2,"hidden click-open card");
             form.Command(CardAction.Meter,s.TimerCommand());
             form.Command(CardAction.Meter,s.TimerCommand());
             s=read();
@@ -56,7 +57,7 @@ static class OrbTests {
             s=read();
             Check(!s.Running && s.meterReply=="ok" && s.meterTotal==130,"completed frame");
             form.Apply(s);
-            form.Command(CardAction.Hold);
+            form.Command(CardAction.Collapse);
             form.Close();
         }
         return 0;
@@ -106,10 +107,20 @@ static class OrbTests {
             var area=Screen.FromHandle(form.Handle).WorkingArea;
             Check(form.Width==form.Height && !form.Visible,"native disc");
             var closed=NativeBounds(form);
-            form.Command(CardAction.Hold);
-            Check(NativeBounds(form).Height>closed.Height && !form.Visible,"pin the native card");
-            form.Command(CardAction.Hold);
-            Check(NativeBounds(form)==closed,"close without moving orb");
+            form.BeginMove(closed.Location,true);
+            form.EndMove();
+            var open=NativeBounds(form);
+            Check(open.Height>closed.Height && !form.Visible,"left click opens the native panel");
+            form.PointerLeft();
+            Check(NativeBounds(form)==open,"panel stays open when pointer leaves");
+            form.Command(CardAction.Details);
+            Check(NativeBounds(form)==open,"switch details without leaving");
+            form.BeginMove(open.Location,false);
+            form.EndMove();
+            Check(NativeBounds(form)==open,"header click leaves panel open");
+            form.BeginMove(closed.Location,true);
+            form.EndMove();
+            Check(NativeBounds(form)==closed,"second left click collapses without moving orb");
             int y=area.Top+area.Height/3;
             for (int i=0;i<100;i++) form.MoveFace(new Point(area.Left+i*2,y),area);
             form.MoveFace(new Point(area.Right-form.Width-4,y),area);
@@ -117,6 +128,18 @@ static class OrbTests {
             form.FinishMove();
             Check(NativeBounds(form)==form.Bounds,"managed bounds match native after docking");
             Check(!form.Visible && form.Right==area.Right && form.Height<form.Width/2,"native right strip");
+            var strip=NativeBounds(form);
+            form.BeginMove(strip.Location,true);
+            form.EndMove();
+            var visibleCard=NativeBounds(form);
+            Check(visibleCard.Height>strip.Height && visibleCard.Right==area.Right,"strip opens inward");
+            var header=new Point(visibleCard.Left+50,visibleCard.Top+25);
+            form.BeginMove(header,false);
+            form.ContinueMove(new Point(header.X,header.Y+17));
+            form.EndMove();
+            Check(NativeBounds(form).Height==visibleCard.Height,"drag header without collapse");
+            form.Command(CardAction.Collapse);
+            Check(!form.IsDisposed && form.Height==strip.Height && form.Top==strip.Top+17,"collapse after drag");
             Check(Options.Load(Path.Combine(dock,"orb.json")).edge==1,"edge saved");
             form.MoveFace(new Point(area.Left+area.Width/3,y),area);
             Check(NativeBounds(form)==form.Bounds && form.Height<form.Width/2,"strip stable while moving");
@@ -130,7 +153,12 @@ static class OrbTests {
         using (var form = new OrbForm(true,dock)) {
             form.Apply(new Stats {today=1,updated=123456000});
             Check(form.Height<form.Width/2 && !form.Visible,"native restart stays docked");
-            form.Close();
+            form.TogglePanel();
+            form.PopulateMenu();
+            var first=form.ContextMenuStrip.Items[0];
+            Check(first.Text=="返回主界面" && !form.IsDisposed,"right-click return menu");
+            first.PerformClick();
+            Check(form.IsDisposed,"only menu return closes the hidden orb");
         }
         Check(OrbArt.Compact(0,false)=="0" && OrbArt.Compact(12345678,false)=="12.3M","compact");
         Check(OrbArt.Compact(999999,false)=="1M" && OrbArt.Compact(210000000,true)=="2.1亿","units");
@@ -187,7 +215,10 @@ static class OrbTests {
         s.meterStart=(now-838)*1000;
         s.meterTotal=86174;
         Check(s.Running && s.Elapsed(now)=="13:58" && s.TimerCommand()=="timer:stop:"+s.meterStart,"live duration");
-        var interactive=new CardState {held=true,bar=5};
+        s.dayDetail=new DayDetail {fresh=1480165,cached=10348483,output=653920,reasoning=163240,
+                                   count=186,sessions=14,peak=342115,last=(now-17)*1000};
+        s.hit=100.0*s.dayDetail.cached/(s.dayDetail.fresh+s.dayDetail.cached);
+        var interactive=new CardState {bar=5};
         using (var bitmap=OrbArt.Paint(s,new Options(),disc,card,now,true,interactive))
         using (var preview=new Bitmap(bitmap.Width+64,bitmap.Height+48))
         using (var g=Graphics.FromImage(preview)) {
@@ -197,6 +228,13 @@ static class OrbTests {
             g.Clear(Color.FromArgb(239,242,251));
             g.DrawImageUnscaled(bitmap,32,24);
             preview.Save(Path.Combine(dir,"orb.png"),ImageFormat.Png);
+        }
+        using (var bitmap=OrbArt.Paint(s,new Options(),disc,card,now,true,new CardState {details=true}))
+        using (var preview=new Bitmap(card.Width+48,card.Height+48))
+        using (var g=Graphics.FromImage(preview)) {
+            g.Clear(Color.FromArgb(239,242,251));
+            g.DrawImage(bitmap,new Rectangle(24,24,card.Width,card.Height),card,GraphicsUnit.Pixel);
+            preview.Save(Path.Combine(dir,"orb-detail.png"),ImageFormat.Png);
         }
         s.meterEnd=s.meterStart+3661000;
         Check(!s.Running && s.Elapsed(now)=="1:01:01","frozen duration");
@@ -235,7 +273,7 @@ static class OrbTests {
             }
             preview.Save(Path.Combine(dir,"orb-sizes.png"),ImageFormat.Png);
         }
-        Console.WriteLine("PASS - native orb docking, strip/ball, persistence, rolling metrics, quota, countdown, DPI and transparency");
+        Console.WriteLine("PASS - native click, sticky panel, header drag, details, collapse, context menu, docking, quota, timer and DPI");
         return 0;
     }
 }
