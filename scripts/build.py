@@ -2,6 +2,7 @@
 from pathlib import Path
 from zipfile import ZipFile, ZIP_DEFLATED
 from hashlib import sha256
+import argparse
 import os
 import struct
 import subprocess
@@ -38,7 +39,7 @@ def icon():
     (BUILD/"meter.ico").write_bytes(blob)
 
 
-def build():
+def build(exe):
     assert sys.version_info[:2] == (3,14) and os.name=="nt" and sys.maxsize>2**32
     BUILD.mkdir(exist_ok=True)
     icon()
@@ -61,13 +62,12 @@ def build():
         z.writestr("python314._pth","python314.zip\n.\nmeter\n")
         # Explicit allowlist: no cached data, tests, source logs or local settings.
         for name in ("indexer.py","parse.py","report.py","server.py","activity.py","web/index.html","web/app.js",
-                     "web/stats.js","web/trace.js","web/live.js","web/style.css","web/mark.svg"):
+                     "web/stats.js","web/trace.js","web/live.js","web/measure.js","web/style.css","web/mark.svg"):
             z.write(ROOT/"meter"/name,"meter/"+name)
     version=sha256(payload.read_bytes()).hexdigest()[:12]
     source=BUILD/"Launcher.cs"
     source.write_text((ROOT/"scripts"/"Launcher.cs").read_text(encoding="utf-8").replace("__VERSION__",version),encoding="utf-8-sig")
     compiler=Path(os.environ["WINDIR"])/"Microsoft.NET"/"Framework64"/"v4.0.30319"/"csc.exe"
-    exe=ROOT/"Codex Meter.exe"
     subprocess.run([str(compiler),"/nologo","/target:winexe","/platform:x64","/optimize+",
                     "/r:System.Windows.Forms.dll","/r:System.IO.Compression.dll","/r:System.IO.Compression.FileSystem.dll",
                     "/win32icon:"+str(BUILD/"meter.ico"),"/out:"+str(exe),
@@ -76,4 +76,10 @@ def build():
 
 
 if __name__=="__main__":
-    build()
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output",type=Path,default=ROOT/"Codex Meter.exe",
+                        help="Use another EXE name while a previous version is running.")
+    args=parser.parse_args()
+    if args.output.suffix.lower() != ".exe":
+        parser.error("Output name must end in .exe")
+    build(args.output.resolve())

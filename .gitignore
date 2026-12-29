@@ -9,6 +9,7 @@ logs/
 *.jsonl
 *.jsonl.zst
 *.timers.json
+*.timer-focus.json
 *.url
 *.log
 .env

@@ -35,7 +35,13 @@ export function decodeActivity(raw,data){
 export function liveReport(snapshot,data,filters,prefs){
   const {start,end,step,rows}=snapshot
   const f={...filters,range:'custom',from:iso(new Date(start)),to:iso(new Date(end-1)),hour:null,compareFrom:''}
-  const result=analyze({...data,rows},f,prefs)
+  const all=analyze({...data,rows},f,prefs)
+  const focus=filters.chatRef?data.byRef.get(filters.chatRef):null
+  // A removed chat must never silently broaden a saved task to all chats.
+  const result=filters.chatRef?analyze({...data,rows:all.rows.filter(r=>r.chat===focus?.id)},f,prefs):all
+  result.missing=!!filters.chatRef&&!focus
+  result.focus=focus
+  result.excluded=all.total.total-result.total.total
   result.bounds={start,end}
   const series=Array.from({length:Math.ceil((end-start)/step)},(_,i)=>{
     const lo=start+i*step
@@ -55,9 +61,10 @@ export function sliceOf(a,key){
           rows:a.rows.filter(r=>r.bucket===key).map(r=>({...r,bucket:0}))}
 }
 
-export function liveRanges(selected,timers,{action,select}){
-  const choices=timers.map(([start,stop])=>[String(start),
-    (stop?'':'计量中 · ')+iso(new Date(start)).slice(5).replace('-','/')+' '+clock(start)+(stop?' · '+duration(stop-start):'')])
+export function liveRanges(selected,timers,{action,select,focusName}){
+  const choices=timers.map(([start,stop,ref])=>[String(start),
+    (stop?'':'计量中 · ')+iso(new Date(start)).slice(5).replace('-','/')+' '+clock(start)+(stop?' · '+duration(stop-start):'')+
+    (ref?' · '+focusName(ref):'')])
   return `<div class="ranges live-ranges">${windows.map(([key,name])=>action('live-range',name,'',selected===key?'on':'',key)).join('')}</div>
     ${choices.length?select('live-history','查看计量记录',[['','计量记录'],...choices],selected,/^\d+$/.test(selected)?'active':''):''}`
 }
@@ -71,7 +78,7 @@ export function pointText(g,measure,whole){
 
 export function liveView(a,state,ui){
   const {timers,selected,issue,measure,prefs,sort,type,page,pending,finishing}=state
-  const {icon,select,action,tabs,label,num,whole,table,pager,html,refreshOptions}=ui
+  const {icon,select,action,tabs,label,num,whole,table,pager,html,refreshOptions,focusName}=ui
   const running=activeTimer(timers),isCurrent=running&&String(running)===selected
   const period=windows.find(([key])=>key===selected)?.[1]||(isCurrent?'本次计量':'计量记录')
   const elapsed=duration(a.bounds.end-a.bounds.start)
@@ -79,15 +86,24 @@ export function liveView(a,state,ui){
   const rate=total[measure]*60000/(a.bounds.end-a.bounds.start)
   const pace=a.bounds.end-a.bounds.start>=60000?'平均 '+num(Math.round(rate),true)+' Token / 分钟':'未满 1 分钟'
   const stop=`<button class="stop-timer" data-action="meter-stop"><i></i>结束计量</button>`
+  const saved=timers.filter(r=>r[1])
+  const limited=a.focus||a.missing
+  const context=limited?`<div class="focus-band${a.missing?' missing':''}">
+      ${icon('threads',17)}<strong>${a.missing?'原对话已不在当前索引中':html(focusName(a.focus.ref))}</strong>
+      <small>${a.missing?'已暂停显示这段用量':`仅此对话 · 已排除其他对话的 ${whole(a.excluded)} Token`}</small>
+      <span>${pending?'':action('focus-pick','更换','','link')}${action('focus-set','解除锁定','','link')}</span>
+    </div>`:isCurrent||period==='计量记录'?'<small class="live-scope">包含同时运行的其他对话。选择「锁定对话」可单独统计一项任务。</small>':''
   const title=`<div class="live-head"><div>
       <h2>${isCurrent?'<i class="dot"></i> ':''}${period}</h2>
       <span>${interval(a.bounds)}</span>${period==='计量记录'?`<b>${elapsed}</b>`:''}
     </div>
     <div class="timer-controls">
+      ${saved.length>=2?action('measure-compare','对比计量','layers'):''}
+      ${limited||pending?'':action('focus-pick','锁定对话','threads')}
       ${running?`<button class="link" data-action="live-range" data-key="${running}" title="查看本次计量">${icon('clock',15)} 计量中 <b id="elapsed">${duration(Date.now()-running)}</b></button>`:''}
-      ${issue?'':running?stop:action('meter-start','开始计量','clock','primary')}
+      ${issue?'':running?stop:a.missing?'':action('meter-start','开始计量','clock','primary')}
     </div></div>
-    ${isCurrent||period==='计量记录'?'<small class="live-scope">按响应时间统计，可能包括同时运行的其他对话。可在下方按对话查看。</small>':''}`
+    ${context}`
   const stats=[['total','总 Token',whole(total.count)+' 条记录'],['net','去缓存用量','未缓存输入 '+num(total.fresh,true)],
       ['output','输出 Token','推理输出 '+num(total.reason,true)],['hit','缓存命中率','缓存输入 '+num(total.cache,true)]]
   const cards=`<div class="live-stats">${stats.map(([k,name,note])=>`<div><small>${name}</small>
@@ -140,8 +156,8 @@ export function liveView(a,state,ui){
         `<div class="live-empty">${icon('clock',25)}<b>这段时间没有匹配的记录</b>
         <p>可切换时间范围或清除筛选。新响应写入本机日志并完成索引后才会出现。</p></div>`}
     </section>`
-  return `<section class="panel live-top">${title}${cards}</section>
+  return `<section class="panel live-top">${title}${a.missing?'':cards}</section>
     ${issue?`<div class="notice">${html(issue)}</div>`:''}
     ${finishing?'<div class="notice cool">正在核对结束前的日志，完成后将自动更新。</div>':''}
-    ${chart}${recent}<small class="live-note">计量只保存起止时间，可回看最近 20 段。包括这段时间内其他对话的响应，可用筛选缩小范围。刷新间隔对所有页面生效。</small>`
+    ${a.missing?'':chart+recent}<small class="live-note">保留最近 20 次计量的起止时间和对话范围。完成两次后可对比。项目、模型及来源筛选仅影响当前查看。刷新间隔对所有页面生效。</small>`
 }

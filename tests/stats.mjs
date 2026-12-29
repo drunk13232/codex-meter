@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import {decode,analyze,buckets,period,shift,csv,chartPeriod,summarize} from '../meter/web/stats.js'
 import {traceReport,traceExport,spanLabel} from '../meter/web/trace.js'
 import {decodeActivity,liveReport,sliceOf,duration,activeTimer} from '../meter/web/live.js'
+import {comparison,comparisonCsv,difference,candidates} from '../meter/web/measure.js'
 const d=decode({projects:['P','Q'],models:['A','B'],sessions:{1:['main','One',0,0,false],2:['child','Two',1,1,true]},
  rows:[[1,2024030111,0,100,60,30,10,130,0,1,130,1,1],
        [1,2024022910,0,200,40,10,4,210,0,2,120,2,2],
@@ -55,7 +56,7 @@ console.log('PASS · local dates, comparison, filters, cache, pricing, monthly s
   assert.equal(activeTimer([[start,start+2]]),0)
   console.log('PASS · live timestamps, empty intervals, drilldowns, cross-midnight filters, cost and stale metadata')
 }
-const grouped=decode({projects:['a','b'],models:['One','Two'],chats:{1:['id','task',true],4:['orphan','',false]},
+const grouped=decode({projects:['a','b'],models:['One','Two'],chats:{1:['id','task',true,'root'],4:['orphan','task',false,'other']},
  sessions:{1:['main','task',0,0,false,1],2:['agent','',1,1,false,1],3:['review','',1,2,false,1],4:['solo','',0,2,true,4]},
  rows:[[1,2024022810,0,50,45,10,5,60,0,1,60,1,1],
        [1,2024022911,0,100,50,20,10,120,0,1,120,2,2],
@@ -78,6 +79,38 @@ assert.equal(analyze(grouped,{...f,kind:'2',archive:'0'},p,'2024-03-01').total.t
 assert.equal(buckets(old,'day'),buckets(old,'day'))
 assert.equal(buckets(old,'week',true)[0].total,60)
 console.log('PASS · role amounts, conversation aggregation, yesterday, cache reuse, filters')
+{
+  const start=new Date(2024,1,29,10).getTime()
+  const snap={start,end:start+120000,step:60000,rows:old.rows.map((r,i)=>({...r,bucket:i%2}))}
+  const run=(chatRef,filters={},win=snap)=>liveReport(win,grouped,{...f,chatRef,...filters},{rates:{One:[1,0,2]}})
+  const task=run('root'),other=run('other'),all=run('')
+  assert.equal(task.total.total,730)
+  assert.equal(task.excluded,280)
+  assert.equal(task.total.total+other.total.total,all.total.total)
+  assert.equal(run('root',{project:'b'}).total.total,610)
+  assert.equal(run('root',{model:'One'}).total.total,210)
+  assert.equal(run('root',{kind:'2'}).total.total,520)
+  assert.equal(run('root',{archive:'1'}).total.total,0)
+  assert.equal(run('missing').total.total,0)
+  assert(run('missing').missing)
+  assert.equal(liveReport(sliceOf(task,0),grouped,{...f,chatRef:'root'},p).total.total,task.series[0].total)
+  assert.deepEqual(task.byChat.get(1).parts,[120,90,520])
+  const list=candidates(grouped,snap,ref=>grouped.byRef.get(ref).title)
+  assert.equal(list.length,2)
+  assert.equal(list.find(v=>v.chat.ref==='root').total,730)
+  const model=comparison(task,other,'net')
+  assert.equal(model.main.delta,task.total.net-other.total.net)
+  assert.equal(model.roles.reduce((s,r)=>s+r.delta,0),model.main.delta)
+  assert.equal(model.rows.find(v=>v.key==='pace').x,task.total.net/2)
+  assert.equal(model.rows.find(v=>v.key==='cost').delta,null)
+  assert.equal(model.rows.find(v=>v.key==='hit').relative,null)
+  assert.equal(comparison(task,run('missing'),'net').main.delta,null)
+  assert.equal(difference('net',100,0).relative,null)
+  assert.equal(difference('hit',90,70).delta,20)
+  assert.equal(comparison(run('root',{}, {...snap,end:start+50000,step:25000}),other,'net').rows.find(v=>v.key==='pace').x,null)
+  assert.equal(comparisonCsv(model,'').find(r=>r[0]==='总 Token')[4],450)
+  console.log('PASS · simultaneous chats, same titles, locked roles, missing groups, comparison rates and coverage')
+}
 
 const span={from:'2024-02-20',to:'2024-03-03'}
 assert.deepEqual(chartPeriod('2024-02','month',span),{range:'custom',from:span.from,to:'2024-02-29',hour:null})

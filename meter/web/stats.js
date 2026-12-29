@@ -18,8 +18,10 @@ export function decode(data){
   data.projects=projects
   let first=iso()
   data.chats??={}
-  for(const [id,[key,title,resolved]] of Object.entries(data.chats)){
-    data.chats[id]={id:+id,key,title,resolved}
+  data.byRef=new Map()
+  for(const [id,[key,title,resolved,ref]] of Object.entries(data.chats)){
+    data.chats[id]={id:+id,key,title,resolved,ref}
+    if(ref)data.byRef.set(ref,data.chats[id])
   }
   for(const [id,s] of Object.entries(data.sessions)){
     const [key,title,project,kind,archived,chat=+id]=s

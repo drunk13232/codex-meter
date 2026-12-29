@@ -125,6 +125,35 @@ class TestIndex(unittest.TestCase):
         self.assertEqual(self.data["metrics"]["pairs"],2)
         self.assertEqual(self.data["metrics"]["resets"],0)
         self.assertEqual(self.data["limits"][0]["windows"][0][:2],[12,300])
+    def test_measurement_focus_legacy_resume_and_rebinding(self):
+        db = Path(self.tmp.name)/"demo.db"
+        db.with_suffix(".timers.json").write_text("[[100, 200]]",encoding="utf8")
+        clock=Measurements(db)
+        first,second="a"*32,"b"*32
+        self.assertEqual(clock.entries,[[100,200]])
+        clock.change("start",0,300,first)
+        clock=Measurements(db)
+        self.assertEqual(clock.entries,[[300,0,first],[100,200]])
+        self.assertEqual(clock.bounds("300",350),(300,350))
+        self.assertEqual(clock.change("stop",300,400),[300,400,first])
+        clock.change("focus",0,420,second,100,"")
+        self.assertEqual(Measurements(db).entries,[[300,400,first],[100,200,second]])
+        with self.assertRaises(ValueError):
+            clock.change("focus",0,430,"",100,"")
+        with self.assertRaises(ValueError):
+            clock.change("focus",0,445,"private title",100,second)
+        with self.assertRaises(ValueError):
+            clock.change("focus",0,450,first,888,"")
+        clock.change("focus",0,470,"",100,second)
+        self.assertEqual(Measurements(db).entries,[[300,400,first],[100,200]])
+        self.assertEqual(json.loads(clock.path.read_text()),[[300,400],[100,200]])
+        self.assertEqual(json.loads(clock.focus_path.read_text()),{"300":first})
+        clock.focus_path.write_text('{"300":"invalid"}')
+        clock=Measurements(db)
+        self.assertTrue(clock.issue)
+        self.assertEqual(clock.entries,[])
+        with self.assertRaises(ValueError):
+            clock.change("start",0,500)
     def test_append_checkpoint_at_boundary_and_rewrite(self):
         first=self.meta+record("abc",usage(120),usage(120))
         self.f.write_bytes(first)
@@ -287,6 +316,11 @@ class TestIndex(unittest.TestCase):
         self.assertEqual(len(groups),2)
         root=next(key for key,info in groups.items() if info[2])
         self.assertEqual(groups[root][:2],["root-id","Visible title"])
+        ref=groups[root][3]
+        self.assertRegex(ref,r"^[0-9a-f]{32}$")
+        self.assertEqual(overview(self.index,True)["chats"][root][3],ref)
+        (self.home/"session_index.jsonl").write_text('{"id":"root-id","thread_name":"Renamed"}\n')
+        self.assertEqual(overview(self.index)["chats"][root][3],ref)
         self.assertEqual(sum(row[7] for row in self.data["rows"]
                              if self.data["sessions"][row[0]][5]==root),210)
         masked=str(overview(self.index,True))

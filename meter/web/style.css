@@ -570,4 +570,73 @@ button.live-column:hover:not(:disabled),button.live-column:focus-visible{backgro
  .live-footer button.link{min-height:28px}
  .chats-table td.focus-metric:nth-child(5):after{content:" 输出"}
 }
+.focus-band,.focus-band>span,.pair-head,.pair-roles,.pair-roles span{display:flex;align-items:center;gap:10px}
+.focus-band{flex-wrap:wrap;gap:6px 10px;background:var(--pale);padding:7px 12px;border-radius:10px;margin-top:14px;color:var(--accent2);font-size:13px}
+.focus-band strong{max-width:50ch;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.focus-band small{color:var(--secondary)}
+.focus-band>span{margin-left:auto}
+.focus-band.missing{background:#ee91441a;color:var(--text)}
+.live-head .timer-controls{gap:8px}
+.live-head .timer-controls>button:not(.link){min-height:36px;padding:7px 12px}
+dialog.focus-picker{width:min(95vw,620px)}
+.focus-picker .search{width:100%;margin-top:14px}
+.focus-picker .choice b{font-size:14px}
+.focus-picker .choice b span{white-space:nowrap;flex-shrink:0;font-size:12px}
+.focus-picker .choice small{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.focus-picker .unlock{color:var(--accent2);font-weight:600}
+.focus-picker #choices>.note{margin:14px}
+.focus-picker #choices>.link{margin:10px auto;display:flex}
+dialog.pair-dialog{width:min(96vw,920px);max-height:94dvh}
+.pair-dialog .modal-head{margin-bottom:14px}
+.pair-selection{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);align-items:center;gap:15px}
+.pair-selection>div{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;align-self:start;gap:4px 10px;min-width:0;font-size:13px}
+.pair-selection>div small{grid-column:2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--accent2)}
+.pair-selection>div>b{white-space:nowrap}
+.pair-selection .select{flex:1}
+.pair-selection select{min-width:0}
+.pair-selection .bare{color:var(--accent2);gap:4px}
+.pair-dialog .note{margin:9px 0 13px;overflow-wrap:anywhere}
+.pair-hero{padding:17px 22px 15px;border:1px solid var(--line);border-radius:var(--rad);margin:12px 0 14px;background:linear-gradient(120deg,var(--pale),var(--sub) 70%)}
+.pair-head{justify-content:space-between;flex-wrap:wrap;margin-bottom:12px}
+.pair-head strong{display:block;font-size:24px;letter-spacing:-.4px;font-weight:650}
+.pair-head em{font-weight:600;font-style:normal;font-size:16px;color:var(--accent2);letter-spacing:0;white-space:nowrap}
+.pair-bar{display:grid;grid-template-columns:auto minmax(0,1fr) minmax(105px,auto);align-items:center;gap:14px;margin:7px 0;font-size:13px;text-align:right}
+.pair-bar div{display:flex;background:var(--line);height:15px;border-radius:5px;overflow:hidden}
+.pair-hero .role-0{background:#6062e9}.pair-hero .role-1{background:#1bb797}.pair-hero .role-2{background:#f0a347}
+.pair-roles{flex-wrap:wrap;gap:6px 22px;margin-top:13px;color:var(--secondary);font-size:12px}
+.pair-roles span{gap:6px}
+.pair-roles i{width:9px;height:9px;border-radius:3px}
+.pair-table th,.pair-table td{height:32px;padding:6px 12px;font-size:13px}
+.pair-table td:nth-child(2){font-weight:600}
+.pair-table td:first-child{color:var(--secondary)}
+.pair-table tr.chosen td{color:var(--accent2)}
+.pair-dialog .form-actions{margin-top:12px}
+@media(max-width:680px){
+ .pair-selection{grid-template-columns:minmax(0,1fr);gap:6px;position:relative}
+ .pair-selection>div{padding-right:40px}
+ .pair-selection .bare{position:absolute;right:0;font-size:0;padding:7px;gap:0}
+ dialog.pair-dialog{padding:14px}
+ .pair-hero{padding:12px}
+ .pair-head strong{font-size:20px}
+ .pair-bar{gap:8px;grid-template-columns:auto minmax(0,1fr) minmax(68px,auto);font-size:12px}
+ .pair-table,.pair-table tbody{display:block}
+ .pair-table thead{height:1px;width:1px;position:absolute;clip-path:inset(100%);overflow:hidden}
+ .pair-table tr{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:3px 12px;padding:9px 0;border-bottom:1px solid var(--line)}
+ .pair-table td{padding:0;height:auto;border:none;font-size:12px;white-space:normal;overflow-wrap:anywhere}
+ .pair-table td:first-child{grid-column:1;grid-row:1;font-weight:600;font-size:13px}
+ .pair-table td:nth-child(2){grid-column:2;grid-row:1}
+ .pair-table td:nth-child(3){grid-column:3;grid-row:1}
+ .pair-table td:nth-child(4){grid-column:1/3;grid-row:2}
+ .pair-table td:nth-child(5){grid-column:3;grid-row:2}
+ .pair-table td:not(:first-child)::before{color:var(--muted);font-size:11px;font-weight:400}
+ .pair-table td:nth-child(2)::before{content:"本次 "}
+ .pair-table td:nth-child(3)::before{content:"对照 "}
+ .pair-table td:nth-child(4)::before{content:"差值 "}
+ .pair-table td:nth-child(5)::before{content:"变化 "}
+ .pair-dialog .form-actions{position:sticky;bottom:-14px;background:var(--card);padding-block:10px;border-top:1px solid var(--line);flex-wrap:wrap;gap:7px}
+ .live-head .timer-controls>button:not(.link){padding:7px 9px;font-size:12px;gap:4px}
+ .timer-controls .link{flex-basis:100%;justify-content:flex-start}
+ .focus-band strong{max-width:calc(100% - 35px)}
+ .focus-band>span{margin-left:0}
+}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}

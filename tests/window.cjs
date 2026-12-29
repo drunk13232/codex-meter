@@ -13,7 +13,17 @@ async function main(){
  const expectedDemo=makeDemo(home)
  fs.writeFileSync(path.join(dir,'settings.json'),JSON.stringify({private:false,refresh:0}))
  const env={...process.env,METER_DATA:dir,CODEX_HOME:home}
- const app=spawn(path.resolve('Codex Meter.exe'),['--headless'],{windowsHide:true,stdio:'ignore',env})
+ // The cache filename depends on the Python runtime's local time zone.
+ // Optional migration fixture using the same 3.14 installation as the build.
+ if(process.env.METER_TEST_PYTHON){
+   const filename=require('node:child_process').execFileSync(process.env.METER_TEST_PYTHON,[
+      '-X','utf8','-B','-c','from indexer import home,database,data_dir; print(database(home(),data_dir()).with_suffix(".timers.json").name)'],
+      {cwd:path.resolve('meter'),env,windowsHide:true,encoding:'utf8'}).trim()
+   assert.match(filename,/^usage-v1-[0-9a-f]+\.timers\.json$/)
+   const t=Date.now()-10000
+   fs.writeFileSync(path.join(dir,filename),JSON.stringify([[t-1200000,t],[t-2400000,t-1200000],[t-3600000,t-2400000]]))
+ }
+ const app=spawn(path.resolve(process.env.METER_TEST_EXE||'Codex Meter.exe'),['--headless'],{windowsHide:true,stdio:'ignore',env})
  app.unref()
  let url
  for(let i=0;i<120;i++){
@@ -72,6 +82,27 @@ async function main(){
  await change('#refresh','5');await autoSaved
  assert.equal((await api('status')).prefs.refresh,5)
  await capture('live')
+ if(process.env.METER_TEST_PYTHON){
+   assert.equal(status.timers.length,3)
+   await click(a('measure-compare'));await ready('.pair-table')
+   await noOverflow('measurement comparison')
+   await capture('compare')
+   await change('#pair-1',String(status.timers[2][0]));await ready('.pair-table')
+   await click(a('pair-metric')+'[data-key=net]');await ready('.pair-table')
+   assert.match(await el('.pair-head small').innerText(),/去缓存/)
+   await page.setViewportSize({width:390,height:844});await noOverflow('comparison mobile')
+   assert.equal(await el('#pair-output .scroll').evaluate(e=>e.scrollWidth-e.clientWidth),0)
+   await capture('compare-mobile')
+   await page.setViewportSize({width:1440,height:980})
+   await click('dialog [data-action=close]')
+ }
+ await click(a('focus-pick'));await ready('#focus-query')
+ await fill('#focus-query','demo-0-task-0')
+ await click('#choices .choice');await ready('.focus-band')
+ assert.equal(await page.locator('.live-list tbody tr').count(),1)
+ await capture('focused')
+ await click('.focus-band [data-action=focus-set]')
+ assert.equal(await page.locator('.focus-band').count(),0)
  const liveNumber=async()=>Number((await el('.live-stats .number').getAttribute('title')).replaceAll(',',''))
  const snapshotValue=await liveNumber()
  assert(snapshotValue>0)
@@ -437,12 +468,84 @@ async function main(){
  await page.setViewportSize({width:390,height:820});await noOverflow('live history mobile')
  await page.setViewportSize({width:1440,height:980})
  console.log('Meter PASS · reload, stale stop, final scan in manual mode, exact detail, history and model filter')
+ // Two concurrent conversations, including a child and an automated review.
+ const root='demo-0-task-0',gid=demo.sessions[task][5]
+ await click(a('focus-pick'));await fill('#focus-query',root)
+ await click('#choices .choice[data-key="'+gid+'"]')
+ await ready('.focus-band')
+ assert.equal((await api('status')).timers[0][2],demo.chats[gid][3])
+ await click(a('meter-start'));await ready(a('meter-stop'))
+ const second=(await api('status')).timers[0]
+ assert.equal(second[2],demo.chats[gid][3])
+ const addResponse=(id,model,input,cached,output)=>{
+   fs.appendFileSync(path.join(home,'sessions',id+'.jsonl'),JSON.stringify({
+     type:'token_usage_record',timestamp:new Date(second[0]+1).toISOString(),
+     payload:{thread_id:id,response_id:'parallel-'+id,model,usage:{
+       input_tokens:input,cached_input_tokens:cached,output_tokens:output,total_tokens:input+output}}
+   })+'\n')
+ }
+ addResponse(root,'gpt-5.4',900,600,100)
+ addResponse(root+'-child-1','gpt-5.4-mini',300,170,50)
+ addResponse(root+'-child-2','codex-auto-review',90,50,10)
+ addResponse('demo-0-task-1','gpt-5.4',9000,0,999)
+ await pause(1100)
+ await click(a('meter-stop'))
+ await page.waitForFunction(()=>document.querySelector('.live-stats .number')?.title==='1,450'&&!document.querySelector('[data-action=export]').disabled)
+ assert.match(await el('.focus-band').innerText(),/9,999/)
+ assert.equal(await el('.live-stats>div:nth-child(2) .number').getAttribute('title'),'630')
+ await click(a('live-type')+'[data-key=sessions]')
+ assert.equal(await page.locator('.live-list tbody tr').count(),3)
+ await click(a('measure-compare'));await ready('.pair-table')
+ const pairValues=key=>page.locator('.pair-table tr[data-value="'+key+'"] td').allTextContents()
+ assert.deepEqual((await pairValues('total')).slice(1,4),['1,450','501','+949'])
+ assert.deepEqual((await pairValues('net')).slice(1,4),['630','201','+429'])
+ await click(a('pair-swap'));await ready('.pair-table')
+ assert.deepEqual((await pairValues('total')).slice(1,4),['501','1,450','−949'])
+ await click(a('pair-swap'));await ready('.pair-table')
+ const csvPair=page.waitForEvent('download')
+ await click(a('pair-export'))
+ const pairFile=fs.readFileSync(await (await csvPair).path(),'utf8')
+ assert(pairFile.includes('"1450","501","949"')&&pairFile.includes('自动审核'))
+ await click(a('pair-open'));await ready('.focus-band')
+ await click('.focus-band [data-action=focus-set]')
+ await page.waitForFunction(()=>document.querySelector('.live-stats .number')?.title==='11,449')
+ await click(a('live-type')+'[data-key=chats]')
+ await click('.live-list tbody tr[data-key="'+gid+'"]')
+ await click('dialog [data-action=focus-set]');await ready('.focus-band')
+ assert.equal(await liveNumber(),1450)
+ await page.reload();await ready('.live-list')
+ await change('#live-history',String(second[0]));await ready('.focus-band')
+ assert.equal(await liveNumber(),1450)
+ await change('#model-filter','codex-auto-review');assert.equal(await liveNumber(),100)
+ await click(a('measure-compare'));await ready('.pair-table')
+ assert.equal((await pairValues('net'))[3],'—')
+ assert.equal(await page.locator('dialog [data-action=pair-export]').count(),0)
+ await click('dialog [data-action=close]');await click(a('clear'))
+ console.log('Focused meter PASS · 1,450 selected, 9,999 excluded, 3 roles, persisted rebind, comparison, missing filter and CSV')
  await nav('overview')
  await click(a('privacy'));await page.waitForSelector('[data-action=privacy].active');await ready('.kpi')
  await page.waitForFunction(()=>/^项目 \d+$/.test(document.querySelector('.rank-title span:last-child').textContent))
  await nav('live');await ready('.live-list .row-title')
  assert(!/demo-0-task|C:\/demo/.test(await el('.live-list').innerText()))
- assert.equal(await liveNumber(),501)
+ assert.equal(await liveNumber(),1450)
+ assert(!/demo-0-task|C:\/demo/.test(await el('.focus-band').innerText()))
+ await click(a('measure-compare'));await ready('.pair-table')
+ const hiddenCsv=page.waitForEvent('download')
+ await click(a('pair-export'))
+ const maskedPair=fs.readFileSync(await (await hiddenCsv).path(),'utf8')
+ assert(!maskedPair.includes(root)&&!maskedPair.includes(demo.chats[gid][1])&&!maskedPair.includes(demo.chats[gid][3]))
+ assert(maskedPair.includes('"1450","501","949"'))
+ await page.setViewportSize({width:360,height:800})
+ await noOverflow('private comparison')
+ assert.equal(await el('#pair-output .scroll').evaluate(e=>e.scrollWidth-e.clientWidth),0)
+ await page.setViewportSize({width:1440,height:980})
+ await click('dialog [data-action=close]')
+ await nav('chats');await ready('.chats-table .row-title')
+ await click('.chats-table .row-title');await click('dialog [data-action=chat-meter]')
+ await ready('#nav [href="#live"][aria-current]');await ready('.focus-band')
+ await ready(a('meter-stop'))
+ assert((await api('status')).timers[0][2])
+ await click(a('meter-stop'));await ready(a('meter-start'))
  assert.deepEqual(errors,[])
  console.log('UI PASS · metrics, theme, filters, dates, navigation, search, sorting, detail, rates, quota, exports, refresh, reload, widths')
  }finally{await browser.close()}

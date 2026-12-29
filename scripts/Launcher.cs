@@ -7,7 +7,7 @@ using System.Windows.Forms;
 using System.Threading;
 [assembly: AssemblyTitle("Codex Meter")]
 [assembly: AssemblyDescription("Local Codex usage dashboard")]
-[assembly: AssemblyVersion("1.3.0.0")]
+[assembly: AssemblyVersion("1.4.0.0")]
 class Launcher {
     [STAThread]
     static int Main(string[] args) {

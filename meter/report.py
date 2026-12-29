@@ -2,6 +2,7 @@
 from contextlib import closing
 from datetime import datetime
 from functools import lru_cache
+from hashlib import sha256
 import json
 import math
 import os
@@ -104,7 +105,10 @@ def conversations(records, sessions, titles, private):
         gid = by_key.setdefault(key, fid)
         if gid not in groups:
             title = titles.get(key) or ""
-            groups[gid] = [str(gid) if private else key, title, resolved]
+            # A file id can be reused after a log disappears. Persist only a
+            # stable digest of the root id, independent of title and privacy.
+            ref = sha256(key.encode("utf-8","surrogatepass")).hexdigest()[:32]
+            groups[gid] = [str(gid) if private else key, title, resolved, ref]
         file.append(gid)
     return groups
 

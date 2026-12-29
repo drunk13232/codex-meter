@@ -22,6 +22,7 @@ from report import overview, detail, load_prefs, store_prefs
 from activity import Measurements, activity, now_ms
 
 ASSETS = {"/":"index.html", "/app.js":"app.js", "/stats.js":"stats.js", "/trace.js":"trace.js", "/live.js":"live.js",
+          "/measure.js":"measure.js",
           "/style.css":"style.css", "/mark.svg":"mark.svg"}
 TYPES = {".html":"text/html; charset=utf-8", ".js":"text/javascript; charset=utf-8",
          ".css":"text/css; charset=utf-8", ".svg":"image/svg+xml"}
@@ -153,10 +154,11 @@ class Handler(BaseHTTPRequestHandler):
                 if url.path == "/api/timer":
                     try:
                         with s.timer_lock:
-                            record = s.timers.change(body.get("action"), body.get("running"), now_ms())
+                            record = s.timers.change(body.get("action"),body.get("running"),now_ms(),
+                                                     body.get("ref",""),body.get("start"),body.get("prior"))
                     except ValueError as exc:
                         return self.send({"error":str(exc)},409)
-                    if record[1]:
+                    if body.get("action") == "stop":
                         # Obtain one final snapshot even if automatic scans are disabled.
                         if s.index.status["busy"]:
                             s.sync_queued = True
@@ -173,8 +175,12 @@ class Handler(BaseHTTPRequestHandler):
                 version = int(q["version"][0])
                 if version != s.index.status["version"]:
                     return self.send(dict(changed=True))
-                start,end = s.timers.bounds(q["window"][0],now_ms())
+                window = q["window"][0]
+                with s.timer_lock:
+                    start,end = s.timers.bounds(window,now_ms())
+                    focus = next((r[2] for r in s.timers.entries if len(r)>2 and str(r[0])==window),"")
                 result = activity(s.index,start,end)
+                result["focus"] = focus
                 if version != s.index.status["version"]:
                     return self.send(dict(changed=True))
                 return self.send(gzip.compress(encode(result),compresslevel=2),zipped=True)
