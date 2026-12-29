@@ -21,6 +21,7 @@ from indexer import home, data_dir, Index, database
 from report import overview, detail, load_prefs, store_prefs, report_edges
 from activity import Measurements, activity, now_ms
 from ranking import Ranking
+from orb import OrbHost
 
 ASSETS = {"/":"index.html", "/app.js":"app.js", "/stats.js":"stats.js", "/trace.js":"trace.js", "/live.js":"live.js",
           "/measure.js":"measure.js","/digest.js":"digest.js","/poster.js":"poster.js","/reports.js":"reports.js",
@@ -52,11 +53,12 @@ class Dashboard(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = False
 
-    def __init__(self, root, data, idle=180):
+    def __init__(self, root, data, idle=180, headless=False):
         self.data = data
         self.prefs = load_prefs(data)
         self.index = Index(root, data)
         self.ranking = Ranking(self.index)
+        self.orb = OrbHost(self, launch, headless)
         self.timers = Measurements(self.index.db)
         self.timer_lock = threading.Lock()
         self.sync_queued = False
@@ -75,6 +77,8 @@ class Dashboard(ThreadingHTTPServer):
 
     def service_actions(self):
         now = time.monotonic()
+        if self.orb.active():
+            self.last_client = now
         if self.idle and now-self.last_client > self.idle:
             self.index.cancel.set()
             threading.Thread(target=self.shutdown,daemon=True).start()
@@ -83,6 +87,10 @@ class Dashboard(ThreadingHTTPServer):
         if (self.sync_queued or interval and now-self.last_sync>=interval) and not self.index.status["busy"]:
             self.sync_queued = False
             self.sync()
+
+    def server_close(self):
+        self.orb.close()
+        super().server_close()
 
     def dataset(self):
         with self.lock:
@@ -147,6 +155,11 @@ class Handler(BaseHTTPRequestHandler):
                 if n < 0 or n > (2097152 if url.path == "/api/ranking" else 131072):
                     return self.send({},413)
                 body = json.loads(self.rfile.read(n) or b"{}")
+                if url.path == "/api/orb":
+                    try:
+                        return self.send(s.orb.change(body))
+                    except RuntimeError as exc:
+                        return self.send({"error": str(exc)},409)
                 if url.path == "/api/ranking":
                     result = s.ranking.read(body)
                     return self.send(gzip.compress(encode(result),compresslevel=2),zipped=True)
@@ -172,7 +185,7 @@ class Handler(BaseHTTPRequestHandler):
                             s.sync()
                     return self.send(dict(record=record,timers=s.timers.entries))
             elif url.path == "/api/status":
-                return self.send(dict(**s.index.status, prefs=s.prefs,timers=s.timers.entries,
+                return self.send(dict(**s.index.status, prefs=s.prefs,timers=s.timers.entries,orb=s.orb.status(),
                                       timerIssue=s.timers.issue,queued=s.sync_queued))
             elif url.path == "/api/data":
                 return self.send(s.dataset(),zipped=True)
@@ -244,7 +257,7 @@ def run():
                 time.sleep(.1)
             raise RuntimeError("已有实例正在启动，请稍后重试。")
     try:
-        with Dashboard(root,data,30 if args.headless else 180) as server:
+        with Dashboard(root,data,30 if args.headless else 180,headless=args.headless) as server:
             endpoint.write_text(server.url,encoding="ascii")
             server.sync()
             if not args.headless:

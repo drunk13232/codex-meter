@@ -2,7 +2,7 @@
 
 在 Windows 上查看 Codex 的本机 Token 用量。可以跨会话找出用量最高的单次响应，也可以锁定一个对话，连同它的子代理和自动审核一起计量。支持对比两次任务，以及把日、周、月用量保存成图片和 Markdown 报告。
 
-**[下载 Windows x64 版](https://github.com/drunk13232/codex-meter/releases/latest)** · [单次用量](#单次用量) · [任务计量](#实时用量与任务计量) · [用量报告](#用量报告) · [对比两次计量](#对比两次计量) · [用量追踪](#用量追踪) · [从源码运行](#从源码运行和验证) · [统计口径](#统计口径) · [数据和隐私](#数据和隐私)
+**[下载 Windows x64 版](https://github.com/drunk13232/codex-meter/releases/latest)** · [桌面悬浮球](#桌面悬浮球) · [单次用量](#单次用量) · [任务计量](#实时用量与任务计量) · [用量报告](#用量报告) · [对比两次计量](#对比两次计量) · [用量追踪](#用量追踪) · [从源码运行](#从源码运行和验证) · [统计口径](#统计口径) · [数据和隐私](#数据和隐私)
 
 ![Codex Meter 用量总览，使用虚构的项目和会话](docs/overview.png)
 
@@ -17,6 +17,23 @@
 Windows 版为未签名的便携程序。可使用 PowerShell 的 `Get-FileHash -Algorithm SHA256` 对照相应版本的校验值。GitHub 自动生成的 Source code 压缩包需要按下方源码步骤运行。
 
 升级前关闭旧版的全部窗口，等待旧服务退出，通常约需三分钟。将新版 EXE 放在原文件夹运行，保留 `.meter` 即可沿用已有索引、偏好和 1.3 的计量记录。从 1.0 升级时，旧索引缺失的关联信息需要补读日志头。处理时可以查看总量及原始会话，对话汇总和分组导出会在关联结束后开放。
+
+## 桌面悬浮球
+
+在 Windows 版 1.7 中，点右上角的 **悬浮球**，或到“设置与数据”点“缩小为悬浮球”。程序会先显示悬浮球，再尝试最小化当前的 Codex Meter 窗口。如果未能确认前台窗口归属，面板会提示你手动最小化。
+
+![使用模拟数据绘制的桌面悬浮球和悬停明细](docs/orb.png)
+
+球心默认显示今天的总 Token。圆环和下方文字优先显示 5 小时额度已用比例，其次为 7 天额度，再其次为今日缓存命中率。额度取自本机日志中的 Codex 快照，已过重置时间的百分比会自动隐藏。用量按系统本地日期统计所有项目，不受面板筛选影响。
+
+| 操作 | 效果 |
+| --- | --- |
+| 鼠标悬停 | 查看今日总量、去缓存用量、缓存命中率、本月用量、额度快照和重置时间 |
+| 单击 | 返回原面板并收起悬浮球。原窗口已关闭或无法识别时，重新打开面板 |
+| 按住拖动 | 移动悬浮球，松开后记住位置 |
+| 右键 | 手动刷新、切换球心指标、选择小中大尺寸、开关置顶或关闭悬浮球 |
+
+悬浮球沿用面板的刷新间隔，选“仅手动”时可以用右键菜单里的“立即刷新”。关闭主面板后，悬浮球仍能独立更新。要退出程序，请将面板和悬浮球都关闭。位置、尺寸、指标和置顶偏好保存在 `.meter/orb.json`，悬浮球中不显示项目路径、会话标题或 ID。
 
 ## 单次用量
 
@@ -101,7 +118,7 @@ Windows 版为未签名的便携程序。可使用 PowerShell 的 `Get-FileHash 
 
 程序使用环境变量 CODEX_HOME，未设置时使用当前用户目录下的 .codex。仅在 sessions 和 archived_sessions 中读取 .jsonl 与 .jsonl.zst 文件。会话名称取自 session_index.jsonl。仅统计可识别的本机日志，其他设备、被清理的历史和未写入日志的调用不在覆盖范围内。
 
-本地服务仅绑定 127.0.0.1 的随机端口，接口需要当前实例的随机凭据。程序没有对外上传或账户查询逻辑。窗口关闭后约三分钟没有请求，服务会自动退出。不要向其他人分享窗口启动地址。
+本地服务仅绑定 127.0.0.1 的随机端口，接口需要当前实例的随机凭据。程序没有对外上传或账户查询逻辑。主面板和悬浮球全部关闭后，约三分钟没有请求，服务会自动退出。不要向其他人分享窗口启动地址。
 
 EXE 同目录下的 .meter 保存解包运行库、本地 SQLite 索引、启动状态和偏好。索引内含项目路径、ID、模型、时间、用量及额度快照，不保存对话正文、工具输出或会话标题。计量起止时间按数据源分开存入 `*.timers.json`。为一次计量锁定对话时，`*.timer-focus.json` 另存计量起点和对话 ID 的摘要，用于重新匹配。请将这两个文件一并保留。隐私模式只影响面板和新导出，不加密本机索引。如需分享程序只复制 EXE。建议把程序放在个人本地文件夹，避免把 .meter 放进共享或同步目录。
 
@@ -133,7 +150,7 @@ EXE 同目录下的 .meter 保存解包运行库、本地 SQLite 索引、启动
 
 ## 从源码运行和验证
 
-以下命令在仓库根目录的 PowerShell 中执行。使用 Windows x64 的 [CPython 3.14](https://www.python.org/downloads/windows/)，`python` 需指向该解释器。应用只依赖 Python 标准库，常规使用无需 Node.js。
+以下命令在仓库根目录的 PowerShell 中执行。使用 Windows x64 的 [CPython 3.14](https://www.python.org/downloads/windows/)，`python` 需指向该解释器。面板服务只依赖 Python 标准库，常规使用无需 Node.js。源码模式下如需悬浮球，请先执行下文的构建命令生成 `build/MeterOrb.exe`，然后再启动服务。
 
 ~~~powershell
 git clone https://github.com/drunk13232/codex-meter.git
@@ -161,6 +178,15 @@ node tests/ranking.mjs
 node --check meter/web/app.js
 ~~~
 
+原生悬浮球测试会在隐藏窗体中检查菜单指令和偏好，并把模拟数据的绘制结果保存到 `tests/output/`。生命周期测试需先构建 EXE，约需 70 秒，期间会检查无浏览器访问时的增量刷新和关闭后的自动退出。
+
+~~~powershell
+$csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+& $csc /nologo /platform:x64 /codepage:65001 /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll /main:OrbTests /out:build\OrbTests.exe scripts\Orb.cs tests\OrbTests.cs
+& '.\build\OrbTests.exe'
+python -X utf8 -B tests/orb_lifetime.py
+~~~
+
 界面测试还需要先构建 EXE，并安装 Edge 和 Playwright。如果已经装好 Playwright，可以跳过第一条命令。支持用 `EDGE_PATH` 和 `PLAYWRIGHT_DIR` 指定浏览器可执行文件和 Playwright 模块的位置。
 
 ~~~powershell
@@ -171,7 +197,7 @@ node tests/refresh.cjs
 
 窗口测试在 `build/check-*` 内生成虚构的会话和归档，覆盖测试进程的 `CODEX_HOME` 和 `METER_DATA`。它用 `--headless` 参数启动打包好的程序，在无头 Edge 中核对统计、筛选、导出和隐私切换。报告测试会实际下载 PNG 和 Markdown，逐像素比对图片与预览，并核对文字中的用量、费用和隐藏项。无需预先运行 Codex。截图和示例报告保存在 `tests/output/`。刷新测试单独模拟索引升级期间的界面状态。
 
-源码的 meter/parse.py 处理日志，meter/indexer.py 管理增量索引，meter/activity.py 查询实时用量并保存计量区间，meter/ranking.py 计算单次排行、分位数和相邻记录，meter/report.py 和 meter/server.py 提供本地数据，meter/web 下是原生界面。scripts/build.py 与 scripts/Launcher.cs 负责打包及启动。
+源码的 meter/parse.py 处理日志，meter/indexer.py 管理增量索引，meter/activity.py 查询实时用量并保存计量区间，meter/ranking.py 计算单次排行、分位数和相邻记录，meter/report.py 和 meter/server.py 提供本地数据，meter/web 下是面板界面。meter/orb.py 通过本地管道将汇总值传给 scripts/Orb.cs 绘制的 Windows 悬浮球。scripts/build.py 与 scripts/Launcher.cs 负责打包及启动。
 
 ## 反馈与许可
 

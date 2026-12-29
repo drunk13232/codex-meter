@@ -43,6 +43,11 @@ def build(exe):
     assert sys.version_info[:2] == (3,14) and os.name=="nt" and sys.maxsize>2**32
     BUILD.mkdir(exist_ok=True)
     icon()
+    compiler=Path(os.environ["WINDIR"])/"Microsoft.NET"/"Framework64"/"v4.0.30319"/"csc.exe"
+    subprocess.run([str(compiler),"/nologo","/target:winexe","/platform:x64","/optimize+","/codepage:65001",
+                    "/r:System.Windows.Forms.dll","/r:System.Drawing.dll","/r:System.Web.Extensions.dll",
+                    "/win32icon:"+str(BUILD/"meter.ico"),"/out:"+str(BUILD/"MeterOrb.exe"),
+                    str(ROOT/"scripts"/"Orb.cs")],check=True)
     with ZipFile(BUILD/"python314.zip","w", ZIP_DEFLATED,compresslevel=6) as lib:
         for f in sorted((PY/"Lib").rglob("*.py")):
             rel = f.relative_to(PY/"Lib")
@@ -59,17 +64,17 @@ def build(exe):
                      "libcrypto-3.dll","_zoneinfo.pyd","pyexpat.pyd","_elementtree.pyd","_overlapped.pyd"):
             z.write(PY/"DLLs"/name,name)
         z.write(BUILD/"python314.zip","python314.zip")
+        z.write(BUILD/"MeterOrb.exe","MeterOrb.exe")
         z.writestr("python314._pth","python314.zip\n.\nmeter\n")
         # Explicit allowlist: no cached data, tests, source logs or local settings.
         for name in ("indexer.py","parse.py","report.py","server.py","activity.py","ranking.py","web/index.html","web/app.js",
-                     "web/ranking.js",
+                     "orb.py","web/ranking.js",
                      "web/stats.js","web/trace.js","web/live.js","web/measure.js","web/digest.js",
                      "web/poster.js","web/reports.js","web/style.css","web/mark.svg"):
             z.write(ROOT/"meter"/name,"meter/"+name)
     version=sha256(payload.read_bytes()).hexdigest()[:12]
     source=BUILD/"Launcher.cs"
     source.write_text((ROOT/"scripts"/"Launcher.cs").read_text(encoding="utf-8").replace("__VERSION__",version),encoding="utf-8-sig")
-    compiler=Path(os.environ["WINDIR"])/"Microsoft.NET"/"Framework64"/"v4.0.30319"/"csc.exe"
     subprocess.run([str(compiler),"/nologo","/target:winexe","/platform:x64","/optimize+",
                     "/r:System.Windows.Forms.dll","/r:System.IO.Compression.dll","/r:System.IO.Compression.FileSystem.dll",
                     "/win32icon:"+str(BUILD/"meter.ico"),"/out:"+str(exe),

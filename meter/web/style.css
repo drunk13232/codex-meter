@@ -63,6 +63,7 @@ main{margin-left:var(--rail);padding:28px var(--pad) 45px;max-width:1980px}
 header{min-height:40px;margin-bottom:25px}
 .title,.actions,.toolbar,.tools,.ranges,.chips,.sync,.legend,.legend span,.legend label,.search,.pages,.form-actions,.dates,.rank-title,.part-list button>span:first-child,.notice{display:flex;align-items:center}
 .title{gap:18px;min-width:0}.actions{gap:10px}.actions .primary{height:38px}.actions .primary span{margin-left:-7px}
+.actions .orb{height:38px;padding-inline:11px;gap:5px}
 .sync{font-size:12px;gap:7px;color:var(--muted)}
 .dot{width:7px;height:7px;border-radius:100%;background:#1eb88c;box-shadow:0 0 0 3px #1eb88c16;display:inline-block}
 .dot.busy{background:var(--accent)}.dot.warn{background:#ef9144}
@@ -342,6 +343,7 @@ dialog.drawer{margin:0 0 0 auto;inset:0 0 0 auto;border-radius:14px 0 0 14px;wid
  .title{gap:12px}
 }
 @media(max-width:910px){
+ .actions .orb{width:38px;padding:0}.actions .orb span{display:none}
  .toolbar .spacer{display:none}.datebtn{margin-right:auto}
  .charts{grid-template-columns:minmax(0,1.8fr) minmax(252px,1fr)}
  .ranks{grid-template-columns:minmax(0,1fr)}
@@ -394,6 +396,7 @@ dialog.drawer{margin:0 0 0 auto;inset:0 0 0 auto;border-radius:14px 0 0 14px;wid
  .actions,.title{gap:6px}
  h1{font-size:19px}
  button.icon{width:34px;min-height:36px;height:36px}
+ .actions .orb{width:34px;height:36px}
  .actions .primary{padding:6px 10px;min-height:36px;height:36px;font-size:12px}
  .actions .primary span{display:none}
  .ranges{width:100%}.ranges button{flex:1;padding:0 4px;min-height:35px}

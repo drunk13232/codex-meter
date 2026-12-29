@@ -82,6 +82,39 @@ async function main(){
  await ready('.kpi')
  await ready('.rank-title')
  await capture('demo')
+ // A headless launcher uses the real bundled layered HWND and pipe without
+ // showing, activating or minimizing a window on the user's desktop.
+ const postOrb=(body,key=token)=>fetch(base+'api/orb',{method:'POST',headers:{'X-Meter':key},body:JSON.stringify(body)})
+ assert.deepEqual(status.orb,{available:true,active:false})
+ assert.equal((await postOrb({action:'open'},'invalid')).status,403)
+ assert.equal((await postOrb({action:'open',marker:'not-a-marker'})).status,400)
+ const showOrb=async selector=>{
+   const title=await page.title()
+   const response=page.waitForResponse(r=>r.url()===base+'api/orb',{timeout:12000})
+   await click(selector)
+   const result=await (await response).json()
+   assert.equal(result.active,true,result.error)
+   assert.equal(result.minimized,false)
+   await ready('.actions .orb.active:not(:disabled)')
+   assert.equal(await page.title(),title)
+ }
+ try{
+   await showOrb('.actions .orb')
+   const duplicate=await (await postOrb({action:'open',marker:'a'.repeat(32)})).json()
+   assert.deepEqual(duplicate,{available:true,active:true})
+   await pause(2250)
+   assert.equal((await api('status')).orb.active,true)
+   await click('.actions .orb')
+   await ready('.actions .orb:not(.active):not(:disabled)')
+   assert.equal((await api('status')).orb.active,false)
+   await click('aside '+a('settings'));await ready('#unit')
+   await showOrb('#view '+a('orb'))
+   await click('#view '+a('orb'))
+   await ready('.actions .orb:not(.active):not(:disabled)')
+   assert.equal((await api('status')).orb.active,false)
+   await nav('overview')
+   console.log('EXE orb: authenticated open, hidden native paint, one instance, tick, close and reopen from settings')
+ }finally{await postOrb({action:'close'})}
  // Edge drops scripted downloads in rapid bursts. Space out the requests
  // while still requiring each individual browser download to complete.
  const spaceDownloads=()=>pause(150)

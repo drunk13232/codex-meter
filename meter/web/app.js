@@ -8,6 +8,7 @@ import {RankingPage} from './ranking.js'
 const $=s=>document.querySelector(s)
 const html=s=>String(s??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'","&#39;")
 const paths={
+ orb:'M12 3a9 9 0 1 0 9 9M12 8a4 4 0 1 0 4 4M21 3l-6 6m0-5v5h5',
  singles:'M4 6h2m4 0h10M4 12h2m4 0h7M4 18h2m4 0h4',
  report:'M5 3h10l4 4v14H5zM14 3v5h5M8 17v-3m4 3v-6m4 6v-4',
  threads:'M7 3h10v6H7zM12 9v4M6 16v-3h12v3M3 16h6v5H3zM15 16h6v5h-6z',
@@ -55,6 +56,7 @@ let traceResult,inspection=null,inspectPage=0,eventOrder='latest',traceIndex=0,t
 let liveWindow='',liveSnapshot=null,liveType='chats',liveSort='end',liveMeasure='total',timerBusy=false
 let timers=[],timerRevision=0,liveRevision=0,finishing=false
 let rollingRef='',picker=null,pair=null
+let orbPending=false,orbRevision=0
 const refreshOptions=[[5,'5 秒'],[15,'15 秒'],[30,'30 秒'],[60,'1 分钟'],[300,'5 分钟'],[0,'仅手动']]
 const selectedTimer=()=>timers.find(t=>String(t[0])===liveWindow)
 const focusRef=()=>selectedTimer()?selectedTimer()[2]||'':rollingRef
@@ -126,7 +128,7 @@ function nav(){
   $('[data-action=settings]').innerHTML=icon('gear',19)+'设置与数据'
   $('[data-action=settings]').classList.toggle('active',page==='settings')
   $('#heading').textContent=pages[page][0]
-  document.title=pages[page][0]+' · Codex Meter'
+  if(!orbPending)document.title=pages[page][0]+' · Codex Meter'
   $('[data-action=export]').hidden=page==='settings'||page==='report'
 }
 function init(){
@@ -136,8 +138,44 @@ function init(){
   $('[data-action=export]').innerHTML=icon('export',16)+'导出<span>数据</span>'
   applyTheme()
 }
+function renderOrb(){
+  const active=!!status?.orb?.active
+  const label=active?'关闭悬浮球':'缩小为悬浮球'
+  for(const button of document.querySelectorAll('[data-action=orb]')){
+    button.hidden=!status?.orb?.available
+    button.disabled=orbPending
+    button.classList.toggle('active',active)
+    if(button.getAttribute('aria-label')!==label||!button.firstChild){
+      button.title=label
+      button.setAttribute('aria-label',label)
+      button.innerHTML=icon('orb')+'<span>'+(button.closest('.actions')?'悬浮球':label)+'</span>'
+    }
+  }
+}
+async function toggleOrb(){
+  if(orbPending||!status?.orb?.available)return
+  const action=status.orb.active?'close':'open'
+  const marker=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('')
+  orbPending=true
+  renderOrb()
+  // The native window will only minimize the foreground app with this exact title.
+  if(action==='open')document.title='Codex Meter ['+marker+']'
+  try{
+    const result=await api('orb',{action,marker})
+    status.orb=result
+    orbRevision++
+    if(action==='open'&&result.minimized===false)
+      toast('悬浮球已开启，可手动最小化当前窗口')
+    if(action==='close')toast('已关闭悬浮球')
+  }finally{
+    orbPending=false
+    document.title=pages[page][0]+' · Codex Meter'
+    renderOrb()
+  }
+}
 function renderStatus(){
   if(!status)return
+  renderOrb()
   const s=status
   const warn=s.error||s.failed||data?.errors.length
   const busy=s.busy&&(!s.updated||s.total-s.done>1||s.seconds>0.9||s.linking)
@@ -158,8 +196,10 @@ async function poll(force=false){
   polling=true
   lastPoll=Date.now()
   try{
-    const last=prefs,rev=timerRevision,previous=status
-    status=await api('status')
+    const last=prefs,rev=timerRevision,previous=status,orbRev=orbRevision
+    const incoming=await api('status')
+    if(orbRev!==orbRevision)incoming.orb=status.orb
+    status=incoming
     if(rev!==timerRevision||timerBusy)return
     const privacyChanged=data&&status.prefs.private!==data.private
     prefs=status.prefs
@@ -278,6 +318,7 @@ function render(preserve=false){
   $('[data-action=export]').disabled=pending||page==='live'&&(!a.total.count||finishing)
   $('#view').innerHTML=pending?`<div class="panel empty">${icon('threads',30)}<h2>正在关联主对话和子会话</h2><p>完成后自动显示汇总。你可以先查看原始会话明细。</p><a class="link" href="#sessions">查看会话明细 ${icon('right',14)}</a></div>`:
     page==='live'?livePanel():page==='settings'?settings():page==='cost'?costView():page==='trace'&&data.rows.length?tracking():!a.rows.length?empty():page==='overview'?overview():page==='calendar'?calendar():analysis()
+  if(page==='settings')renderOrb()
   if(old&&$('#search')){$('#search').focus({preventScroll:true});$('#search').setSelectionRange(...old)}
   else if(focus)document.getElementById(focus)?.focus({preventScroll:true})
   if(scroll.length)document.querySelectorAll('#view .scroll').forEach((el,i)=>el.scrollLeft=scroll[i]||0)
@@ -803,13 +844,14 @@ function settings(){
     ${setting('外观','切换浅色、深色或跟随系统',select('theme','外观',[['light','浅色'],['dark','深色'],['system','跟随系统']],prefs.theme))}
     ${setting('数字格式','将鼠标停在数值上可查看完整数字',select('unit','数字格式',[['compact','K / M / B'],['cn','万 / 亿'],['full','完整数字']],prefs.unit))}
     ${setting('自动刷新','窗口打开后，仅检查变更的日志',select('refresh','自动刷新',refreshOptions,prefs.refresh))}
+    ${setting('桌面悬浮球',status?.orb?.available?'显示全局用量，不受页面筛选影响。悬停查看明细，单击返回，拖动调整位置，右键可切换指标和大小。':'请使用包含悬浮球的 Windows 版 EXE。',status?.orb?.available?action('orb',status.orb.active?'关闭悬浮球':'缩小为悬浮球','orb'):'')}
     ${setting('隐私模式','在界面与新导出中隐藏项目路径、会话标题和原始 ID。',action('privacy-setting',prefs.private?'已开启 · 关闭':'开启',prefs.private?'hidden':'eye'))}
     ${setting('费用估算','按模型自定义每百万 Token 的美元单价',action('prices','管理单价','coin'))}
     </section>
     <section class="panel source"><div class="panel-head"><h2>本机数据源</h2>${action('rebuild','重建索引','sync')}</div>
     <code>${html(data.home)}</code><p class="note">只读扫描 sessions 和 archived_sessions 中的 JSONL 与 Zstandard 压缩日志。会话名称来自 session_index.jsonl。程序只在本机提供面板，索引保存在 EXE 旁的 .meter 目录，不保存对话正文。显示时间采用系统本地时区。</p>
     <div id="diagnostics">${diagnostics()}</div></section>
-    <section class="panel"><div class="panel-head"><h2>统计口径</h2><small>Codex Meter · v1.6</small></div>${help()}</section>`
+    <section class="panel"><div class="panel-head"><h2>统计口径</h2><small>Codex Meter · v1.7</small></div>${help()}</section>`
 }
 function modal(title,body,cls=''){
   $('#tip').hidden=true
@@ -1011,6 +1053,7 @@ async function act(id,key){
   if(id==='menu')return document.body.classList.toggle('opened')
   if(id==='close')return dialog.close()
   if(id==='retry')return poll(true)
+  if(id==='orb')return toggleOrb()
   if(!data)return
   if(id.startsWith('single-'))return ranking.command(id,key)
   if(id==='report-peak'){

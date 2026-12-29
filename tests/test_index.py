@@ -2,6 +2,9 @@ import json
 import os
 from pathlib import Path
 import unittest
+from unittest.mock import MagicMock
+from types import SimpleNamespace
+from threading import Event
 import tempfile
 from datetime import datetime, timedelta
 from compression import zstd
@@ -14,6 +17,7 @@ from report import overview, detail, store_prefs, load_prefs, report_edges
 from parse import BLOCK, scan_file
 from activity import Measurements, activity
 from ranking import Ranking, PAGE
+from orb import snapshot, OrbHost
 
 NOW = datetime.now().astimezone().replace(hour=12, minute=0, second=0, microsecond=0)
 
@@ -39,6 +43,67 @@ def record(response,amount,counter,sec=1,model="test-model"):
 
 
 class TestIndex(unittest.TestCase):
+    def test_orb_updates_without_dashboard_clients(self):
+        self.f.write_bytes(self.meta+self.ctx+record("first",usage(100,20),usage(100,20)))
+        self.scan()
+        service=SimpleNamespace(index=self.index,prefs=dict(refresh=0,unit="compact"),sync_queued=False)
+        host=OrbHost(service,self.fail,headless=True)
+        child=host.child=MagicMock()
+        def commands():
+            yield b"init\n"
+            yield b"ready\n"
+            yield b"tick\n"  # unchanged, no repaint
+            with self.f.open("ab") as f:
+                f.write(record("second",usage(50,25),usage(150,45),sec=2))
+            self.scan()
+            yield b"tick\n"
+            service.prefs.update(unit="cn")
+            yield b"refresh\n"
+            yield b"reopen\n"  # a hidden run must never launch the dashboard
+        child.stdout.__iter__.side_effect=commands
+        result,ready={},Event()
+        host._serve(child,"a"*32,ready,result)
+        self.assertTrue(ready.is_set() and service.sync_queued)
+        self.assertEqual(result,dict(minimized=False))
+        frames=[json.loads(call.args[0]) for call in child.stdin.write.call_args_list]
+        self.assertEqual([row["today"] for row in frames],[100,150,150])
+        self.assertEqual(frames[1]["net"],105)
+        self.assertTrue(frames[2]["busy"] and frames[2]["manual"])
+        self.assertEqual(frames[2]["unit"],"cn")
+        self.assertNotIn("marker",frames[0])
+
+    def test_orb_calendar_and_aggregates(self):
+        day = datetime(2026, 12, 28).date()
+        self.assertEqual(snapshot(self.index, day), dict(today=0, net=0, month=0, hit=None, limitAt=0))
+        with closing(connect(self.index.db)) as c:
+            for h,inp,cache,out in [(2026113023,999,0,1),(2026120100,100,0,3),
+                                    (2026122800,20,12,3),(2026122823,80,8,7),(2026122900,120,60,30)]:
+                c.execute("INSERT INTO hours VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                          (1,h,"private-model",inp,cache,out,0,inp+out,0,1,inp+out,0,0))
+            c.commit()
+        self.assertEqual(snapshot(self.index, day), dict(today=110,net=90,month=213,hit=20,limitAt=0))
+        self.assertEqual(snapshot(self.index, day+timedelta(days=1))["month"],363)
+        self.assertEqual(snapshot(self.index, datetime(2027,1,1).date())["month"],0)
+
+    def test_orb_aggregate_only_and_latest_quota(self):
+        self.f.write_bytes(self.meta+self.ctx+record("a",usage(100,75,8),usage(100,75,8))+
+                           checkpoint(usage(100,75,8),usage(100,75,8)))
+        self.scan()
+        first=snapshot(self.index,NOW.date())
+        self.assertEqual(first["shortUsed"],12)
+        self.assertEqual(first["shortReset"],0)
+        self.assertNotIn("weekUsed",first)
+        with closing(connect(self.index.db)) as c:
+            for i,name in enumerate(("codex","other")):
+                stamp=first["limitAt"]+1000*(i+1)
+                state=dict(project="secret-path",sid="secret-session",
+                           limits={name:dict(at=stamp,windows=[[35+i,300,12345],[81,10080,67890],[0,60,0]])})
+                c.execute("INSERT INTO files(name,state) VALUES(?,?)",(name,json.dumps(state)))
+            c.commit()
+        self.assertEqual(snapshot(self.index,NOW.date()),
+                         dict(today=108,net=33,month=108,hit=75,limitAt=first["limitAt"]+1000,
+                              shortUsed=35,shortReset=12345,weekUsed=81,weekReset=67890))
+
     def ranking(self, rows):
         with closing(connect(self.index.db)) as c:
             c.executemany("INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?,?,?)", rows)
