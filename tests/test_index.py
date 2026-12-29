@@ -2,7 +2,7 @@ import json
 import os
 from pathlib import Path
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 from types import SimpleNamespace
 from threading import Event
 import tempfile
@@ -17,7 +17,7 @@ from report import overview, detail, store_prefs, load_prefs, report_edges
 from parse import BLOCK, scan_file
 from activity import Measurements, activity
 from ranking import Ranking, PAGE
-from orb import snapshot, OrbHost
+from orb import snapshot, OrbHost, RecentUsage
 
 NOW = datetime.now().astimezone().replace(hour=12, minute=0, second=0, microsecond=0)
 
@@ -43,6 +43,45 @@ def record(response,amount,counter,sec=1,model="test-model"):
 
 
 class TestIndex(unittest.TestCase):
+    def test_orb_rolling_exact_edges_and_midnight(self):
+        end = NOW.replace(hour=0, minute=2)
+        ms = int(end.timestamp()*1000)
+        entries = [(-3600001,7),(-3600000,12),(-3300000,16),(-300001,32),
+                   (-300000,64),(-1,128),(-1,256),(0,512),(1,1024)]
+        with closing(connect(self.index.db)) as db:
+            for i,(delta,amount) in enumerate(entries):
+                fid=1+i%3
+                db.execute("INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                           (fid,i,ms+delta,"model",amount,0,0,0,amount,0,0))
+                hour=int(datetime.fromtimestamp((ms+delta)/1000).strftime("%Y%m%d%H"))
+                db.execute("INSERT INTO hours VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                           (fid,hour,str(i),amount,0,0,0,amount,0,1,amount,ms+delta,ms+delta))
+            db.commit()
+        history=RecentUsage(ms)
+        snapshot(self.index,end.date(),history)
+        self.assertEqual(history.buckets(ms),[12,16]+[0]*8+[32,448])
+        self.assertEqual(history.buckets(ms+1)[11],896)
+        self.assertEqual(sum(history.buckets(ms+3600002)),0)
+        for delta in (0,1,2,60000,300000,300001,1800000,3600001):
+            expected=activity(self.index,ms+delta-3600000,ms+delta)
+            self.assertEqual(sum(history.buckets(ms+delta)),sum(row[7] for row in expected["rows"]))
+
+    def test_orb_expiry_while_idle_and_clock_rollback(self):
+        self.f.write_bytes(self.meta+self.ctx+record("first",usage(100),usage(100),sec=0))
+        self.scan()
+        service=SimpleNamespace(index=self.index,prefs=dict(refresh=0,unit="compact"),sync_queued=False)
+        host=OrbHost(service,self.fail,headless=True)
+        child=host.child=MagicMock()
+        child.stdout.__iter__.return_value=[b"init",b"tick",b"tick",b"tick",b"tick"]
+        t=int(NOW.timestamp()*1000)
+        with patch("orb.now_ms",side_effect=[t+1,t+10,t+300001,t+3600001,t]), \
+             patch("orb.snapshot",wraps=snapshot) as read:
+            host._serve(child,"a"*32,Event(),{})
+            self.assertEqual(read.call_count,2)
+        frames=[json.loads(call.args[0]) for call in child.stdin.write.call_args_list]
+        self.assertEqual([r["trend"][-1] for r in frames],[100,0,0])
+        self.assertEqual([sum(r["trend"]) for r in frames],[100,100,0])
+
     def test_orb_updates_without_dashboard_clients(self):
         self.f.write_bytes(self.meta+self.ctx+record("first",usage(100,20),usage(100,20)))
         self.scan()

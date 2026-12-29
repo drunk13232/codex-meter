@@ -14,12 +14,13 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("Codex Meter · 悬浮球")]
-[assembly: System.Reflection.AssemblyVersion("1.7.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.8.0.0")]
 
 sealed class Stats {
     public long today { get; set; }
     public long net { get; set; }
     public long month { get; set; }
+    public long[] trend { get; set; }
     public long updated { get; set; }
     public long limitAt { get; set; }
     public long shortReset { get; set; }
@@ -32,6 +33,19 @@ sealed class Stats {
     public bool busy { get; set; }
     public string unit { get; set; }
     public string marker { get; set; }
+
+    public long? Amount(int metric) {
+        long amount = today;
+        if (metric == 1) amount = net;
+        if (metric == 2) amount = month;
+        if (metric == 3 || metric == 4) {
+            if (trend == null || trend.Length != 12) return null;
+            amount = trend[11];
+            if (metric == 4) for (int i=0; i<11; i++) amount+=trend[i];
+        }
+        if ((updated==0 || failed) && amount==0) return null;
+        return amount;
+    }
 
     public double? Quota(bool week, long now) {
         long reset = week ? weekReset : shortReset;
@@ -54,13 +68,32 @@ sealed class Stats {
 sealed class Options {
     public int? x, y;
     public int size = 1, metric = 0;
+    public int shape = 0, edge = 0, opacity = 0;
     public bool pinned = true;
+    public bool remaining = false;
+
+    [ScriptIgnore]
+    public bool Strip { get { return shape==2 || (shape==0 && edge!=0); } }
+    public byte Alpha(bool active) {
+        return (byte)(active || opacity==0 ? 255 : opacity==1 ? 191 : 128);
+    }
+
+    public Size Footprint(float scale) {
+        int side=(int)Math.Round((size==0 ? 94 : size==2 ? 146 : OrbArt.Side)*scale);
+        return new Size(side,Strip ? (int)Math.Round(side*OrbArt.StripH/(double)OrbArt.Side) : side);
+    }
 
     public static Options Load(string path) {
         try {
             var o = new JavaScriptSerializer().Deserialize<Options>(File.ReadAllText(path));
-            if (o != null && o.size >= 0 && o.size <= 2 && o.metric >= 0 && o.metric <= 2)
+            if (o != null) {
+                if (o.size<0 || o.size>2) o.size=1;
+                if (o.metric<0 || o.metric>4) o.metric=0;
+                if (o.shape<0 || o.shape>2) o.shape=0;
+                if (o.edge < -1 || o.edge>1) o.edge=0;
+                if (o.opacity<0 || o.opacity>2) o.opacity=0;
                 return o;
+            }
         } catch (Exception) { /* Unreadable preferences must not block the dashboard. */ }
         return new Options();
     }
@@ -79,7 +112,8 @@ sealed class Options {
 
 // Both live mode and the rendering checks use this same transparent artwork.
 static class OrbArt {
-    public const int Side = 120, CardW = 268, CardH = 252;
+    public const int Side = 120, StripH = 50, CardW = 300, CardH = 342;
+    public static readonly string[] Labels = {"今日 Token","今日去缓存","本月 Token","近 5 分钟","近 1 小时"};
     static readonly Color White = Color.White, Mint = Color.FromArgb(103, 244, 211);
     static readonly Color Muted = Color.FromArgb(177, 189, 218), Amber = Color.FromArgb(255, 191, 114);
     static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
@@ -129,90 +163,151 @@ static class OrbArt {
         }
     }
 
-    static void Disc(Graphics g, Stats s, int metric, long now) {
-        var shortUsed = s.Quota(false, now);
-        var weekUsed = s.Quota(true, now);
-        var ratio = shortUsed ?? weekUsed ?? s.hit;
-        Color accent = s.failed || ((shortUsed ?? weekUsed) >= 85) ? Amber : Mint;
-        for (int i = 0; i < 6; i++)
-            using (var shadow = new SolidBrush(Color.FromArgb(6+i*2, 9, 17, 61)))
-                g.FillEllipse(shadow, 2+i, 4+i, 116-i*2, 116-i*2);
-        var face = new Rectangle(5,5,110,110);
-        using (var bg = new LinearGradientBrush(face, Color.FromArgb(78,80,208), Color.FromArgb(18,24,60), 65f))
-            g.FillEllipse(bg,face);
-        using (var rim = new Pen(Color.FromArgb(100, White), 1))
-            g.DrawEllipse(rim, face);
-        using (var track = new Pen(Color.FromArgb(44, White), 4))
-            g.DrawEllipse(track,11,11,98,98);
-        if (ratio > 0) {
-            using (var arc = new Pen(accent,4)) {
-                arc.StartCap = arc.EndCap = LineCap.Round;
-                g.DrawArc(arc,11,11,98,98,-90,(float)Math.Min(360,ratio.Value*3.6));
+    static void Ring(Graphics g, RectangleF bounds, float width, Color color, double? percent) {
+        using (var track = new Pen(Color.FromArgb(44,White),width)) g.DrawEllipse(track,bounds);
+        if (percent > 0) {
+            using (var arc = new Pen(color,width)) {
+                arc.StartCap=arc.EndCap=LineCap.Round;
+                if (percent>=100) g.DrawEllipse(arc,bounds);
+                else g.DrawArc(arc,bounds,-90,(float)(percent.Value*3.6));
             }
         }
-        string caption = metric == 1 ? "今日去缓存" : metric == 2 ? "本月 Token" : "今日 Token";
-        long amount = metric == 1 ? s.net : metric == 2 ? s.month : s.today;
-        bool cn = s.unit == "cn";
-        string value = (s.updated == 0 || s.failed) && amount == 0 ? "—" : Compact(amount,cn);
-        string hint = shortUsed.HasValue ? "5h 已用 " + Percent(shortUsed)
-                    : weekUsed.HasValue ? "7d 已用 " + Percent(weekUsed)
-                    : s.hit.HasValue ? "命中 " + Percent(s.hit) : "暂无额度";
-        if (s.failed) hint = "检查数据源";
-        else if (s.busy && s.updated == 0) hint = "更新中…";
-        Text(g,caption,23,36,74,11.5f,Color.FromArgb(222,228,255));
-        Text(g,value,17,58,86,25,White,true,StringAlignment.Center,!cn);
-        Text(g,hint,22,82,76,11,accent,true);
     }
 
-    static void Quota(Graphics g, int x, Stats s, bool week, long now) {
-        var value = s.Quota(week, now);
-        long reset = week ? s.weekReset : s.shortReset;
-        Color accent = value >= 85 ? Amber : Mint;
-        Text(g,week ? "7 天" : "5 小时",x,166,52,12,Muted,false,StringAlignment.Near);
-        Text(g,Percent(value),x+50,166,54,14,value.HasValue ? accent : Muted,true,StringAlignment.Far,true);
-        Round(g,Color.FromArgb(55,66,97),x,179,104,4,2);
-        if (value > 0) Round(g,accent,x,179,(float)Math.Min(104,1.04*value.Value),4,2);
-        string note = !value.HasValue ? (reset > 0 ? "等待新快照" : "暂无快照")
-                    : reset > 0 ? Stats.Clock(reset,week ? "MM/dd HH:mm" : "HH:mm") + " 重置" : "重置时间未知";
-        Text(g,note,x,196,109,11,Muted,false,StringAlignment.Near);
+    public static double? PercentShown(double? used, bool remaining) {
+        if (!used.HasValue || !remaining) return used;
+        return Math.Max(0,100-used.Value);
     }
 
-    static void Card(Graphics g, Stats s, long now, bool saved) {
-        for (int i=0; i<5; i++) Round(g,Color.FromArgb(12,8,11,35),i,2+i,CardW-2*i,CardH-2-2*i,19-i);
-        Round(g,Color.FromArgb(28,36,65),5,4,CardW-10,CardH-10,15);
-        Round(g,s.failed ? Amber : s.busy ? Color.CornflowerBlue : Mint,21,23,7,7,4);
-        Text(g,"Codex Meter",36,26,112,15,White,true,StringAlignment.Near,true);
-        Text(g,s.Status,138,27,108,11,s.failed ? Amber : Muted,false,StringAlignment.Far);
-        string[] names = {"今日 Token", "今日去缓存", "本月 Token", "今日缓存命中"};
-        string[] values = {s.today.ToString("N0",Inv),s.net.ToString("N0",Inv),s.month.ToString("N0",Inv),Percent(s.hit)};
-        for (int i=0; i<4; i++) {
-            Text(g,names[i],21,54+i*22,94,12.5f,Muted,false,StringAlignment.Near);
-            Text(g,values[i],111,53+i*22,135,14,White,true,StringAlignment.Far,true);
+    static void Face(Graphics g, Stats s, Options o, long now, bool strip) {
+        var shortUsed=s.Quota(false,now);
+        var used=shortUsed ?? s.Quota(true,now);
+        var ratio=PercentShown(used,o.remaining) ?? s.hit;
+        Color accent=s.failed || used>=85 ? Amber : Mint;
+        var amount=s.Amount(o.metric);
+        bool cn=s.unit=="cn";
+        string value=amount.HasValue ? Compact(amount.Value,cn) : "—";
+        string window=shortUsed.HasValue ? "5h" : "7d";
+        string hint=used.HasValue ? window+(o.remaining?" 剩余 ":" 已用 ")+Percent(ratio)
+                     : s.hit.HasValue ? "命中 "+Percent(s.hit) : "暂无额度";
+        if (s.failed) hint="检查数据源";
+        else if (s.busy && s.updated==0) hint="更新中…";
+        Color top=Color.FromArgb(76,82,198),bottom=Color.FromArgb(19,25,61);
+        if (strip) {
+            for (int i=0; i<3; i++) Round(g,Color.FromArgb(25,8,16,45),i,2+i,120-i*2,48-i*2,24-i);
+            Round(g,Color.FromArgb(31,40,79),2,2,116,44,22);
+            using (var bg=new LinearGradientBrush(new Rectangle(6,6,38,38),top,bottom,55f))
+                g.FillEllipse(bg,6,6,38,38);
+            Ring(g,new RectangleF(9,9,32,32),2.6f,accent,ratio);
+            string key=used.HasValue ? window+(o.remaining?"剩余":"已用") : s.hit.HasValue ? "命中" : "";
+            string name=new [] {"今日","去缓存","本月","5分钟","1小时"}[o.metric];
+            string title=name+(key.Length==0 ? "" : " · "+key);
+            Text(g,s.failed ? "!" : Percent(ratio),12,25,26,11,accent,true,StringAlignment.Center,true);
+            Text(g,title,45,15,64,10.5f,Muted);
+            Text(g,value,44,31,66,17.5f,White,true,StringAlignment.Center,!cn);
+            return;
         }
-        Round(g,Color.FromArgb(61,72,101),21,135,225,1,0.5f);
-        string stamp = s.limitAt > 0 ? "已用额度  ·  " + Stats.Clock(s.limitAt/1000,"MM/dd HH:mm") + " 快照" : "已用额度";
-        Text(g,stamp,21,147,224,10.5f,Muted,false,StringAlignment.Near);
-        Quota(g,21,s,false,now);
-        Quota(g,142,s,true,now);
-        Round(g,Color.FromArgb(39,48,82),13,213,242,25,8);
-        Text(g,saved ? "单击返回  ·  拖动移动  ·  右键设置" : "位置或偏好未能保存",15,225,238,11.5f,
-             saved ? Color.FromArgb(201,212,252) : Amber);
+        for (int i=0;i<6;i++)
+            using (var shadow=new SolidBrush(Color.FromArgb(6+i*2,9,17,61)))
+                g.FillEllipse(shadow,2+i,4+i,116-i*2,116-i*2);
+        var face=new Rectangle(5,5,110,110);
+        using (var bg=new LinearGradientBrush(face,top,bottom,65f)) g.FillEllipse(bg,face);
+        using (var rim=new Pen(Color.FromArgb(100,White),1)) g.DrawEllipse(rim,face);
+        Ring(g,new RectangleF(11,11,98,98),4,accent,ratio);
+        Text(g,Labels[o.metric],23,35,74,12,Color.FromArgb(222,228,255));
+        Text(g,value,17,57,86,25,White,true,StringAlignment.Center,!cn);
+        Text(g,hint,22,82,76,11.5f,accent,true);
     }
 
-    public static Bitmap Paint(Stats s, int metric, Rectangle disc, Rectangle card, long now, bool saved) {
+    public static string Reset(long reset, long now) {
+        if (reset<=0) return "重置时间未知";
+        if (reset<=now) return "等待新快照";
+        long minutes=(reset-now+59)/60;
+        long hours=(minutes+59)/60;
+        string wait=minutes>=1440 ? (hours/24)+"天"+(hours%24==0 ? "" : (hours%24)+"时")
+                   : minutes>=60 ? (minutes/60)+"时"+(minutes%60==0 ? "" : (minutes%60)+"分") : minutes+"分";
+        bool sameDay=Stats.Clock(now,"yyyyMMdd")==Stats.Clock(reset,"yyyyMMdd");
+        string approx=minutes>=1440 && minutes%60!=0 ? "约" : "";
+        return Stats.Clock(reset,sameDay?"HH:mm":"MM/dd HH:mm")+" · "+approx+wait+"后";
+    }
+
+    static void Quota(Graphics g, int x, Stats s, bool week, bool remaining, long now) {
+        var used=s.Quota(week,now);
+        var value=PercentShown(used,remaining);
+        long reset=week ? s.weekReset : s.shortReset;
+        Color accent=used>=85 ? Amber : Mint;
+        Text(g,week?"7 天":"5 小时",x,266,52,12,Muted,false,StringAlignment.Near);
+        Text(g,Percent(value),x+54,266,66,15,value.HasValue ? accent : Muted,true,StringAlignment.Far,true);
+        Round(g,Color.FromArgb(55,66,97),x,278,120,4,2);
+        if (value>0) Round(g,accent,x,278,(float)Math.Min(120,1.2*value.Value),4,2);
+        Text(g,!value.HasValue && reset==0 ? "暂无快照" : Reset(reset,now),x,294,123,11,Muted,false,StringAlignment.Near);
+    }
+
+    static string Exact(Stats s, int metric) {
+        long? amount=s.Amount(metric);
+        return amount.HasValue ? amount.Value.ToString("N0",Inv) : "—";
+    }
+
+    static void Trend(Graphics g, Stats s) {
+        Round(g,Color.FromArgb(38,49,88),14,44,272,100,12);
+        Text(g,"近 1 小时",25,60,108,11.5f,Muted,false,StringAlignment.Near);
+        Text(g,"近 5 分钟",165,60,110,11.5f,Muted,false,StringAlignment.Far);
+        Text(g,Exact(s,4),25,79,120,18,White,true,StringAlignment.Near,true);
+        Text(g,Exact(s,3),154,79,121,18,Mint,true,StringAlignment.Far,true);
+        var trend=s.trend;
+        if (trend==null || trend.Length!=12) {
+            Text(g,"近期用量暂不可用",25,114,250,12,Muted);
+            return;
+        }
+        long peak=1;
+        foreach (long n in trend) peak=Math.Max(n,peak);
+        for (int i=0; i<12; i++) {
+            float h=trend[i]>0 ? Math.Max(1.5f,26f*trend[i]/peak) : 1.5f;
+            Color ink=trend[i]==0 ? Color.FromArgb(76,91,133) : i==11 ? Mint : Color.FromArgb(139,150,255);
+            Round(g,ink,25+i*21,119-h,18,h,2.5f);
+        }
+        Text(g,"60 分钟前",25,130,70,10,Muted,false,StringAlignment.Near);
+        Text(g,"每格 5 分钟",106,130,88,10,Muted);
+        Text(g,"现在",215,130,60,10,Muted,false,StringAlignment.Far);
+    }
+
+    static void Card(Graphics g, Stats s, Options o, long now, bool saved) {
+        for (int i=0; i<5; i++) Round(g,Color.FromArgb(12,8,11,35),i,2+i,CardW-2*i,CardH-2-2*i,19-i);
+        Round(g,Color.FromArgb(24,32,59),5,4,CardW-10,CardH-10,15);
+        Round(g,s.failed ? Amber : s.busy ? Color.CornflowerBlue : Mint,21,22,7,7,4);
+        Text(g,"Codex Meter",36,25,112,15,White,true,StringAlignment.Near,true);
+        Text(g,s.Status,150,26,128,11.5f,s.failed ? Amber : Muted,false,StringAlignment.Far);
+        Trend(g,s);
+        for (int i=0; i<4; i++) {
+            Text(g,i==3 ? "今日缓存命中率" : Labels[i],21,160+i*21,104,12.5f,Muted,false,StringAlignment.Near);
+            Text(g,i==3 ? Percent(s.hit) : Exact(s,i),124,159+i*21,154,14,White,true,StringAlignment.Far,true);
+        }
+        Round(g,Color.FromArgb(61,72,101),21,236,257,1,0.5f);
+        Text(g,o.remaining?"剩余额度":"已用额度",21,248,70,11,Muted,false,StringAlignment.Near);
+        if (s.limitAt>0)
+            Text(g,Stats.Clock(s.limitAt/1000,"MM/dd HH:mm")+" 快照",130,248,148,11,Muted,false,StringAlignment.Far);
+        Quota(g,21,s,false,o.remaining,now);
+        Quota(g,158,s,true,o.remaining,now);
+        Round(g,Color.FromArgb(37,47,83),13,304,274,25,8);
+        Text(g,saved?"单击返回  ·  拖动移动  ·  右键设置":"位置或偏好未能保存",15,316,270,11.5f,
+             saved?Color.FromArgb(201,212,252):Amber);
+    }
+
+    public static Bitmap Paint(Stats s, Options options, Rectangle disc, Rectangle card, long now, bool saved) {
         int w = Math.Max(disc.Right,card.Right), h = Math.Max(disc.Bottom,card.Bottom);
         var bmp = new Bitmap(w,h,PixelFormat.Format32bppPArgb);
         using (var g = Graphics.FromImage(bmp)) {
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
             g.TranslateTransform(disc.X,disc.Y);
-            g.ScaleTransform(disc.Width/(float)Side,disc.Height/(float)Side);
-            Disc(g,s,metric,now);
+            bool strip=disc.Height<disc.Width;
+            g.ScaleTransform(disc.Width/(float)Side,disc.Height/(float)(strip?StripH:Side));
+            Face(g,s,options,now,strip);
             if (!card.IsEmpty) {
                 g.ResetTransform();
                 g.TranslateTransform(card.X,card.Y);
                 g.ScaleTransform(card.Width/(float)CardW,card.Height/(float)CardH);
-                Card(g,s,now,saved);
+                Card(g,s,options,now,saved);
             }
         }
         return bmp;
@@ -254,13 +349,13 @@ static class Native {
         catch (EntryPointNotFoundException) { using (Graphics g = Graphics.FromHwnd(hwnd)) return g.DpiX / 96f; }
     }
 
-    public static void Present(IntPtr hwnd, Bitmap bmp, Point location) {
+    public static void Present(IntPtr hwnd, Bitmap bmp, Point location, byte alpha) {
         IntPtr screen = GetDC(IntPtr.Zero), buffer = CreateCompatibleDC(screen);
         IntPtr pixels = IntPtr.Zero, prev = IntPtr.Zero;
         try {
             pixels = bmp.GetHbitmap(Color.FromArgb(0));
             prev = SelectObject(buffer, pixels);
-            var blend = new Blend {alpha=255, format=1};
+            var blend = new Blend {alpha=alpha, format=1};
             Size size = bmp.Size;
             var src = Point.Empty;
             if (!UpdateLayeredWindow(hwnd,screen,ref location,ref size,buffer,ref src,0,ref blend,2))
@@ -322,31 +417,49 @@ struct Placement {
     public Rectangle disc, card;
     public Point origin;
 
-    public static Point Clamp(Point p, Rectangle area, int size) {
-        return new Point(Math.Max(area.Left,Math.Min(p.X,area.Right-size)),
-                         Math.Max(area.Top,Math.Min(p.Y,area.Bottom-size)));
+    public static Point Clamp(Point p, Rectangle area, Size size) {
+        return new Point(Math.Max(area.Left,Math.Min(p.X,area.Right-size.Width)),
+                         Math.Max(area.Top,Math.Min(p.Y,area.Bottom-size.Height)));
     }
 
-    public static Placement At(Point anchor, int size, float scale, Rectangle work, bool expanded) {
-        Point p = Clamp(anchor,work,size);
-        Rectangle ball = new Rectangle(p,new Size(size,size)), info = Rectangle.Empty;
+    public static int Edge(Point p, Rectangle area, int width, float scale) {
+        int margin=(int)Math.Round(14*scale);
+        if (p.X-area.Left<=margin) return -1;
+        if (area.Right-(p.X+width)<=margin) return 1;
+        return 0;
+    }
+
+    public static Point Refit(Point p, Size oldSize, Size size, int edge, Rectangle area) {
+        if (!oldSize.IsEmpty) p.Offset((oldSize.Width-size.Width)/2,(oldSize.Height-size.Height)/2);
+        if (edge<0) p.X=area.Left;
+        if (edge>0) p.X=area.Right-size.Width;
+        return Clamp(p,area,size);
+    }
+
+    public static Placement At(Point anchor, Size size, float scale, Rectangle work, bool expanded) {
+        Point p=Clamp(anchor,work,size);
+        var ball=new Rectangle(p,size);
+        Rectangle info=Rectangle.Empty;
         if (expanded) {
-            int w = (int)Math.Round(OrbArt.CardW*scale), h = (int)Math.Round(OrbArt.CardH*scale);
-            int x = ball.Right + w <= work.Right ? ball.Right : ball.Left - w;
-            int y = Math.Max(work.Top,Math.Min(work.Bottom-h,p.Y+(size-h)/2));
-            if (x >= work.Left && x+w <= work.Right && h <= work.Height) {
-                info = new Rectangle(x,y,w,h);
-            } else if (w <= work.Width) {
-                // A portrait monitor may have more room above or below the orb.
-                x = Math.Max(work.Left,Math.Min(work.Right-w,p.X+(size-w)/2));
-                y = ball.Bottom+h <= work.Bottom ? ball.Bottom : ball.Top-h;
-                if (y >= work.Top) info = new Rectangle(x,y,w,h);
+            // Keep the reading under the pointer, even on a portrait or high-DPI display.
+            int left=ball.Left-work.Left, right=work.Right-ball.Right;
+            int above=ball.Top-work.Top, below=work.Bottom-ball.Bottom;
+            float horizontal=Math.Min(Math.Max(left,right)/(float)OrbArt.CardW,work.Height/(float)OrbArt.CardH);
+            float vertical=Math.Min(work.Width/(float)OrbArt.CardW,Math.Max(above,below)/(float)OrbArt.CardH);
+            bool side=horizontal>=scale || horizontal>=vertical;
+            float fit=Math.Min(scale,side?horizontal:vertical);
+            if (fit>0) {
+                int w=(int)Math.Round(OrbArt.CardW*fit), h=(int)Math.Round(OrbArt.CardH*fit);
+                int x=side ? (right>=w ? ball.Right : ball.Left-w) : p.X+(size.Width-w)/2;
+                int y=side ? p.Y+(size.Height-h)/2 : (below>=h ? ball.Bottom : ball.Top-h);
+                var cardSize=new Size(w,h);
+                info=new Rectangle(Clamp(new Point(x,y),work,cardSize),cardSize);
             }
         }
-        Point origin = info.IsEmpty ? p : Rectangle.Union(ball,info).Location;
+        Point origin=info.IsEmpty ? p : Rectangle.Union(ball,info).Location;
         ball.Offset(-origin.X,-origin.Y);
         if (!info.IsEmpty) info.Offset(-origin.X,-origin.Y);
-        return new Placement { origin=origin, disc=ball, card=info };
+        return new Placement {origin=origin,disc=ball,card=info};
     }
 }
 
@@ -376,14 +489,15 @@ sealed class OrbForm : Form {
     readonly ContextMenuStrip menu = new ContextMenuStrip();
     readonly System.Windows.Forms.Timer tick = new System.Windows.Forms.Timer { Interval=2000 };
     readonly System.Windows.Forms.Timer hover = new System.Windows.Forms.Timer { Interval=260 };
+    readonly System.Windows.Forms.Timer leave = new System.Windows.Forms.Timer { Interval=200 };
     Stats stats;
     Point anchor;
     DragGesture drag;
-    bool expanded, saved=true;
+    bool expanded, active, saved=true;
     Rectangle workArea;
     long lastPaint;
     float lastScale;
-    int side;
+    Size footprint;
 
     protected override bool ShowWithoutActivation { get { return true; } }
     protected override CreateParams CreateParams {
@@ -405,7 +519,7 @@ sealed class OrbForm : Form {
         anchor = options.x.HasValue && options.y.HasValue ?
             new Point(options.x.Value,options.y.Value) : new Point(work.Right-200,work.Top+work.Height/3);
         var area = Screen.FromPoint(anchor).WorkingArea;
-        Location = anchor = Placement.Clamp(anchor,area,1);
+        Location = anchor = Placement.Clamp(anchor,area,new Size(1,1));
         Size = new Size(OrbArt.Side,OrbArt.Side);
         tick.Tick += delegate {
             // Even when the index hasn't changed, quota windows may expire or
@@ -413,6 +527,7 @@ sealed class OrbForm : Form {
             long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             if (stats.Quota(false,now)!=stats.Quota(false,lastPaint) ||
                 stats.Quota(true,now)!=stats.Quota(true,lastPaint) ||
+                (expanded && now/60!=lastPaint/60) ||
                 workArea!=Screen.FromPoint(anchor).WorkingArea || Native.Scale(Handle)!=lastScale)
                 Render();
             Send("tick");
@@ -421,11 +536,19 @@ sealed class OrbForm : Form {
             hover.Stop();
             if (drag==null && !menu.Visible) { expanded=true; Render(); }
         };
+        leave.Tick += delegate {
+            leave.Stop();
+            if (drag!=null || menu.Visible) return;
+            active=false;
+            if (expanded || options.opacity!=0) { expanded=false; Render(); }
+        };
         menu.Opening += delegate(object sender, CancelEventArgs e) { PopulateMenu(); e.Cancel=false; };
+        menu.Closed += delegate { if (!IsDisposed) leave.Start(); };
         ContextMenuStrip = menu;
         FormClosed += delegate {
             tick.Dispose();
             hover.Dispose();
+            leave.Dispose();
             menu.Dispose();
             Application.ExitThread();
         };
@@ -437,18 +560,22 @@ sealed class OrbForm : Form {
     }
 
     void Render() {
-        if (stats == null || IsDisposed) return;
+        if (stats==null || IsDisposed || (drag!=null && drag.Moved)) return;
         lastScale = Native.Scale(Handle);
-        side = (int)Math.Round((options.size == 0 ? 94 : options.size == 2 ? 146 : OrbArt.Side)*lastScale);
         workArea = Screen.FromPoint(anchor).WorkingArea;
-        anchor = Placement.Clamp(anchor,workArea,side);
-        Placement p = Placement.At(anchor,side,lastScale,workArea,expanded);
+        Size size=options.Footprint(lastScale);
+        anchor=Placement.Refit(anchor,footprint,size,options.edge,workArea);
+        footprint=size;
+        Placement p = Placement.At(anchor,footprint,lastScale,workArea,expanded);
         lastPaint = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        using (var bitmap = OrbArt.Paint(stats,options.metric,p.disc,p.card,lastPaint,saved))
-            Native.Present(Handle,bitmap,p.origin);
+        using (var bitmap = OrbArt.Paint(stats,options,p.disc,p.card,lastPaint,saved))
+            Native.Present(Handle,bitmap,p.origin,options.Alpha(active || expanded || menu.Visible));
+        // UpdateLayeredWindow changes the HWND directly. Synchronize the
+        // WinForms bounds before the next drag uses the Location property.
+        UpdateBounds();
     }
 
-    void Apply(Stats update) {
+    internal void Apply(Stats update) {
         bool initial = stats == null;
         stats = update;
         Render();
@@ -496,6 +623,7 @@ sealed class OrbForm : Form {
 
     internal void PopulateMenu() {
         hover.Stop();
+        leave.Stop();
         if (expanded) { expanded=false; Render(); }
         while (menu.Items.Count > 0) {
             var item = menu.Items[0];
@@ -505,13 +633,22 @@ sealed class OrbForm : Form {
         menu.Items.Add("返回主面板",null,delegate { ReturnToDashboard(); });
         menu.Items.Add("立即刷新",null,delegate { Send("refresh"); });
         menu.Items.Add(new ToolStripSeparator());
-        AddChoices("中心数字",new [] {"今日 Token","今日去缓存","本月 Token"},options.metric,
+        AddChoices("中心数字",OrbArt.Labels,options.metric,
             delegate(int i) { options.metric=i; });
         AddChoices("悬浮球大小",new [] {"小","标准","大"},options.size,
             delegate(int i) { options.size=i; });
         var pin = new ToolStripMenuItem("始终置顶") { Checked=options.pinned };
         pin.Click += delegate { TopMost=options.pinned=!options.pinned; Save(); };
         menu.Items.Add(pin);
+        AddChoices("外观",new [] {"靠边变窄条","常驻圆球","常驻窄条"},options.shape,
+            delegate(int i) {
+                options.shape=i;
+                options.edge=i==0 ? Placement.Edge(anchor,workArea,footprint.Width,lastScale) : 0;
+            });
+        AddChoices("空闲时不透明度",new [] {"100%","75%","50%"},options.opacity,
+            delegate(int i) { options.opacity=i; });
+        AddChoices("额度显示",new [] {"已用比例","剩余比例"},options.remaining?1:0,
+            delegate(int i) { options.remaining=i==1; });
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("关闭悬浮球",null,delegate { Close(); });
     }
@@ -529,20 +666,26 @@ sealed class OrbForm : Form {
 
     protected override void OnMouseEnter(EventArgs e) {
         base.OnMouseEnter(e);
+        leave.Stop();
+        if (!active) {
+            active=true;
+            if (options.opacity!=0) Render();
+        }
         if (drag==null && !menu.Visible) hover.Start();
     }
 
     protected override void OnMouseLeave(EventArgs e) {
         base.OnMouseLeave(e);
         hover.Stop();
-        if (expanded) { expanded=false; Render(); }
+        // Moving across the transparent shadow into the card briefly leaves the HWND.
+        leave.Start();
     }
 
     protected override void OnMouseDown(MouseEventArgs e) {
         base.OnMouseDown(e);
         hover.Stop();
         if (e.Button != MouseButtons.Left) return;
-        drag=new DragGesture(PointToScreen(e.Location),anchor,side);
+        drag=new DragGesture(PointToScreen(e.Location),anchor,footprint.Width);
         Capture=true;
         if (expanded) { expanded=false; Render(); }
     }
@@ -550,8 +693,24 @@ sealed class OrbForm : Form {
     protected override void OnMouseMove(MouseEventArgs e) {
         base.OnMouseMove(e);
         if (drag==null) return;
-        anchor=drag.Move(PointToScreen(e.Location));
-        if (drag.Moved) Render();
+        Point pointer=PointToScreen(e.Location);
+        Point next=drag.Move(pointer);
+        if (drag.Moved) MoveFace(next,Screen.FromPoint(pointer).WorkingArea);
+    }
+
+    internal void MoveFace(Point next, Rectangle area) {
+        // Windows already owns the layered bitmap. Move it intact during the
+        // gesture and render the latest data at the destination DPI on release.
+        Point p=Placement.Clamp(next,area,footprint);
+        if (anchor!=p) Location=anchor=p;
+    }
+
+    internal void FinishMove() {
+        var area=Screen.FromPoint(anchor).WorkingArea;
+        options.edge=options.shape==0 ? Placement.Edge(anchor,area,footprint.Width,Native.Scale(Handle)) : 0;
+        Render();
+        Save();
+        leave.Start();
     }
 
     protected override void OnMouseUp(MouseEventArgs e) {
@@ -560,13 +719,17 @@ sealed class OrbForm : Form {
         bool moved=drag.Moved;
         drag=null;
         Capture=false;
-        if (moved) Save();
+        if (moved) FinishMove();
         else ReturnToDashboard();
     }
 
     protected override void OnMouseCaptureChanged(EventArgs e) {
         base.OnMouseCaptureChanged(e);
-        if (!Capture) drag=null;
+        if (!Capture && drag!=null) {
+            bool moved=drag.Moved;
+            drag=null;
+            if (moved) FinishMove();
+        }
     }
 
     [STAThread]

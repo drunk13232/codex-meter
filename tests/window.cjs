@@ -108,6 +108,8 @@ async function main(){
    await ready('.actions .orb:not(.active):not(:disabled)')
    assert.equal((await api('status')).orb.active,false)
    await click('aside '+a('settings'));await ready('#unit')
+   assert.match(await el('#view').innerText(),/窄条/)
+   assert.match(await el('#view').innerText(),/v1\.8/)
    await showOrb('#view '+a('orb'))
    await click('#view '+a('orb'))
    await ready('.actions .orb:not(.active):not(:disabled)')

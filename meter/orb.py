@@ -1,4 +1,5 @@
 """A private, aggregate-only pipe between the local index and the Windows orb."""
+from bisect import bisect_left
 from contextlib import closing
 from datetime import date
 from pathlib import Path
@@ -9,17 +10,45 @@ import sqlite3
 import subprocess
 import threading
 
+from activity import now_ms
 from indexer import connect
 from report import _metadata
 
 
-def snapshot(index, today):
+class RecentUsage:
+    """Twelve rolling five-minute totals, evaluated without polling SQLite."""
+    STEP = 5 * 60 * 1000
+
+    def __init__(self, now):
+        self.since = now
+        self.times = []
+        self.sums = [0]
+
+    def load(self, db):
+        # Skip inactive sessions just as the live page does. Keep future rows
+        # out of the totals until the local clock actually reaches them.
+        start = self.since - 12 * self.STEP
+        for ms, total in db.execute("""
+                SELECT ms,total FROM events
+                WHERE fid IN (SELECT fid FROM hours WHERE last>=?1)
+                  AND ms>=?1 ORDER BY ms""", (start,)):
+            self.times.append(ms)
+            self.sums.append(self.sums[-1] + total)
+
+    def buckets(self, now):
+        cuts = [self.sums[bisect_left(self.times, now-i*self.STEP)] for i in range(12,-1,-1)]
+        return [b-a for a,b in zip(cuts,cuts[1:])]
+
+
+def snapshot(index, today, recent=None):
     """Match the dashboard's local calendar and per-hour uncached input clamp."""
     first = int(today.replace(day=1).strftime("%Y%m%d")) * 100
     start = int(today.strftime("%Y%m%d")) * 100
     latest = {}
     with closing(connect(index.db)) as db:
         db.execute("BEGIN")
+        if recent is not None:
+            recent.load(db)
         month, total, net, inp, cached = db.execute("""
             SELECT sum(total), sum(total) FILTER (WHERE hour>=?1),
                    sum(max(0,inp-cache)+out) FILTER (WHERE hour>=?1),
@@ -60,7 +89,7 @@ class OrbHost:
         # Only this worker writes the pipe. A cached snapshot survives an
         # unchanged scan, but never a date rollover or an index revision.
         s = self.dashboard
-        key, data, previous = None, {}, None
+        key, data, previous, recent = None, {}, None, None
         try:
             with child.stdout, child.stdin:
                 for raw in child.stdout:
@@ -80,17 +109,21 @@ class OrbHost:
                     if event not in (b"tick", b"refresh", b"init"):
                         break
                     st = s.index.status.copy()
-                    revision = (st["version"], date.today())
+                    now = now_ms()
+                    revision = (st["version"], date.fromtimestamp(now / 1000))
                     failed = bool(st["failed"] or st["error"])
-                    if key != revision:
+                    if key != revision or recent is None or now < recent.since:
                         try:
-                            data = snapshot(s.index, revision[1])
-                            key = revision
+                            window = RecentUsage(now)
+                            data = snapshot(s.index, revision[1], window)
+                            key, recent = revision, window
                         except (sqlite3.Error, ValueError, OSError):
                             failed = True
+                            recent = None
                             if key and key[1] != revision[1]:
                                 data = {}
                     payload = dict(data, updated=st["updated"], busy=st["busy"] or s.sync_queued,
+                                   trend=recent.buckets(now) if recent else None,
                                    failed=failed, manual=not s.prefs["refresh"], unit=s.prefs["unit"])
                     if event == b"init" and not self.headless:
                         payload["marker"] = marker
