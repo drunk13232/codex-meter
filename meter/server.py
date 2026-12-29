@@ -10,6 +10,7 @@ import json
 import os
 import re
 import secrets
+import socket
 import subprocess
 import threading
 import time
@@ -53,7 +54,7 @@ class Dashboard(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = False
 
-    def __init__(self, root, data, idle=180, headless=False):
+    def __init__(self, root, data, idle=180, headless=False, *, listener=None, secret=None):
         self.data = data
         self.prefs = load_prefs(data)
         self.index = Index(root, data)
@@ -62,18 +63,38 @@ class Dashboard(ThreadingHTTPServer):
         self.timers = Measurements(self.index.db)
         self.timer_lock = threading.Lock()
         self.sync_queued = False
-        self.secret = secrets.token_urlsafe(32)
+        self.secret = secret or secrets.token_urlsafe(32)
+        self.instance = secrets.token_hex(16)
+        self.restarting = threading.Event()
+        self.stopping = False
+        self.restart_error = ""
+        self.writes = threading.RLock()
         self.lock = threading.Lock()
         self.last_client = self.last_sync = time.monotonic()
         self.idle = idle
         self.cached = (None,None)
-        super().__init__(("127.0.0.1",0), Handler)
+        if listener is None:
+            super().__init__(("127.0.0.1",0), Handler)
+        else:
+            super().__init__(listener.getsockname(), Handler, bind_and_activate=False)
+            self.socket.close()
+            self.socket = listener
+            self.server_name, self.server_port = self.server_address
         self.host = "127.0.0.1:%d" % self.server_port
         self.url = "http://"+self.host+"/#"+self.secret
 
     def sync(self, full=False):
-        if self.index.start(full):
-            self.last_sync = time.monotonic()
+        with self.writes:
+            if not self.restarting.is_set() and self.index.start(full):
+                self.last_sync = time.monotonic()
+
+    def request_restart(self, instance):
+        # A delayed click from a second window must not restart the successor.
+        with self.writes:
+            if instance != self.instance:
+                return False
+            self.restarting.set()
+            return True
 
     def timer_state(self):
         with self.timer_lock:
@@ -82,7 +103,9 @@ class Dashboard(ThreadingHTTPServer):
 
     def measure(self, action, running, ref="", start=None, prior=None):
         """Both interfaces use the same history, stale-write check and final scan."""
-        with self.timer_lock:
+        with self.writes, self.timer_lock:
+            if self.restarting.is_set():
+                raise ValueError("正在重启，请稍后重试。")
             record = self.timers.change(action, running, now_ms(), ref, start, prior)
             entries = self.timers.entries
         if action == "stop":
@@ -94,19 +117,26 @@ class Dashboard(ThreadingHTTPServer):
 
     def service_actions(self):
         now = time.monotonic()
+        if self.stopping:
+            return
         if self.orb.active():
             self.last_client = now
-        if self.idle and now-self.last_client > self.idle:
+        if self.restarting.is_set() or (self.idle and now-self.last_client > self.idle):
+            self.stopping = True
             self.index.cancel.set()
             threading.Thread(target=self.shutdown,daemon=True).start()
-            self.idle = 0
+            return
         interval = self.prefs["refresh"]
         if (self.sync_queued or interval and now-self.last_sync>=interval) and not self.index.status["busy"]:
             self.sync_queued = False
             self.sync()
 
     def server_close(self):
+        self.index.cancel.set()
         self.orb.close()
+        # Wait for the index writer's finally block to close its SQLite connection.
+        with self.index.lock:
+            pass
         super().server_close()
 
     def dataset(self):
@@ -172,16 +202,31 @@ class Handler(BaseHTTPRequestHandler):
                 if n < 0 or n > (2097152 if url.path == "/api/ranking" else 131072):
                     return self.send({},413)
                 body = json.loads(self.rfile.read(n) or b"{}")
+                if url.path == "/api/restart":
+                    if not isinstance(body, dict) or set(body) != {"instance"}:
+                        return self.send({"error":"无效的重启请求。"},400)
+                    if body["instance"] != s.instance:
+                        return self.send({"error":"软件已重启，请刷新面板。"},409)
+                    # Deliver the acknowledgement before asking the serving loop to exit.
+                    self.send({"restarting":True,"instance":s.instance},202)
+                    s.request_restart(body["instance"])
+                    return
                 if url.path == "/api/orb":
                     try:
-                        return self.send(s.orb.change(body))
+                        with s.writes:
+                            if s.restarting.is_set():
+                                return self.send({"error":"正在重启，请稍后重试。"},409)
+                            result = s.orb.change(body)
+                        return self.send(result)
                     except RuntimeError as exc:
                         return self.send({"error": str(exc)},409)
                 if url.path == "/api/ranking":
                     result = s.ranking.read(body)
                     return self.send(gzip.compress(encode(result),compresslevel=2),zipped=True)
                 if url.path == "/api/settings":
-                    with s.lock:
+                    with s.writes, s.lock:
+                        if s.restarting.is_set():
+                            return self.send({"error":"正在重启，请稍后重试。"},409)
                         s.prefs = store_prefs(s.data,body)
                     return self.send(s.prefs)
                 if url.path == "/api/sync":
@@ -196,6 +241,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(result)
             elif url.path == "/api/status":
                 return self.send(dict(**s.index.status, prefs=s.prefs,timers=s.timers.entries,orb=s.orb.status(),
+                                      instance=s.instance,restarting=s.restarting.is_set(),restartError=s.restart_error,
                                       timerIssue=s.timers.issue,queued=s.sync_queued))
             elif url.path == "/api/data":
                 return self.send(s.dataset(),zipped=True)
@@ -241,11 +287,74 @@ class Handler(BaseHTTPRequestHandler):
             self.send({"error":"读取或写入本机数据失败，请检查文件权限和剩余空间。"},500)
 
 
+def serve_worker(root, data, headless):
+    """One disposable service process. Bootstrap data only travels over a private pipe."""
+    boot = json.load(sys.stdin.buffer)
+    listener = (socket.fromshare(bytes.fromhex(boot["socket"])) if os.name == "nt"
+                else socket.socket(fileno=boot["socket"]))
+    with listener, Dashboard(root,data,30 if headless else 180,headless=headless,
+                             listener=listener,secret=boot["secret"]) as server:
+        server.sync()
+        if boot["orb"] is not None:
+            try:
+                server.orb.resume(boot["orb"])
+            except RuntimeError:
+                server.restart_error = "悬浮球恢复失败，请在面板中重新开启。"
+        print("panel" if server.restart_error else "ready",flush=True)
+        server.serve_forever(poll_interval=.25)
+        resume = server.orb.link if server.orb.active() else None
+    if server.restarting.is_set():
+        print(json.dumps({"orb":resume}),flush=True)
+
+
+def supervise(endpoint, headless):
+    # Keep the loopback socket and single-instance lock throughout the handoff.
+    # Never rebind a recently freed port or send credentials on a command line.
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1",0))
+        listener.listen(32)
+        secret = secrets.token_urlsafe(32)
+        url = "http://127.0.0.1:%d/#%s" % (listener.getsockname()[1],secret)
+        cmd = [sys.executable,"-I","-B","-X","utf8",str(Path(__file__).resolve()),"--worker"]
+        if headless:
+            cmd.append("--headless")
+        options = (dict(creationflags=subprocess.CREATE_NO_WINDOW) if os.name=="nt"
+                   else dict(pass_fds=(listener.fileno(),)))
+        first, orb, retried = True, None, False
+        while True:
+            with subprocess.Popen(cmd,stdin=subprocess.PIPE,stdout=subprocess.PIPE,**options) as child:
+                shared = listener.share(child.pid).hex() if os.name=="nt" else listener.fileno()
+                with child.stdin:
+                    child.stdin.write(encode(dict(socket=shared,secret=secret,orb=orb)))
+                ready = child.stdout.readline().strip()
+                if ready not in (b"ready",b"panel"):
+                    if not first and not retried:
+                        retried = True
+                        continue
+                    raise RuntimeError("本地服务未能启动，请重新打开 Codex Meter。")
+                if first:
+                    endpoint.write_text(url,encoding="ascii")
+                    if headless and sys.stdout:
+                        print(url,flush=True)
+                if not headless and (first or ready==b"panel"):
+                    launch(url)
+                first, retried = False, False
+                restart = child.stdout.readline()
+                if child.wait()!=0:
+                    raise RuntimeError("本地服务异常退出，请重新打开 Codex Meter。")
+                if not restart:
+                    return
+                orb = json.loads(restart)["orb"]
+
+
 def run():
     parser = argparse.ArgumentParser()
     parser.add_argument("--headless",action="store_true")
+    parser.add_argument("--worker",action="store_true",help=argparse.SUPPRESS)
     args = parser.parse_args()
     data, root = data_dir(), home()
+    if args.worker:
+        return serve_worker(root,data,args.headless)
     db = database(root, data)
     lock = (db.with_suffix(".lock")).open("a+b")
     endpoint = db.with_suffix(".url")
@@ -267,14 +376,7 @@ def run():
                 time.sleep(.1)
             raise RuntimeError("已有实例正在启动，请稍后重试。")
     try:
-        with Dashboard(root,data,30 if args.headless else 180,headless=args.headless) as server:
-            endpoint.write_text(server.url,encoding="ascii")
-            server.sync()
-            if not args.headless:
-                launch(server.url)
-            elif sys.stdout:
-                print(server.url,flush=True)
-            server.serve_forever(poll_interval=1)
+        supervise(endpoint,args.headless)
     finally:
         endpoint.unlink(missing_ok=True)
         lock.close()
@@ -284,6 +386,10 @@ if __name__ == "__main__":
     try:
         run()
     except Exception as exc:
+        if "--worker" in sys.argv or "--headless" in sys.argv:
+            if sys.stderr:
+                raise
+            sys.exit(1)
         if sys.stderr:
             raise
         import ctypes

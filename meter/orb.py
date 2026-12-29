@@ -139,6 +139,7 @@ class OrbHost:
         base = Path(__file__).resolve().parents[1]
         self.exe = base / ("." if (base / "pythonw.exe").is_file() else "build") / "MeterOrb.exe"
         self.child = None
+        self.link = ""
         self.lock = threading.Lock()
 
     def active(self):
@@ -148,7 +149,7 @@ class OrbHost:
     def status(self):
         return dict(available=os.name == "nt" and self.exe.is_file(), active=self.active())
 
-    def _serve(self, child, marker, ready, result):
+    def _serve(self, child, marker, ready, result, resume=None):
         # Only this worker writes the pipe. A cached snapshot survives an
         # unchanged scan, but never a date rollover or an index revision.
         s = self.dashboard
@@ -159,10 +160,16 @@ class OrbHost:
                     if self.child is not child:
                         break
                     event = raw.strip()
+                    if event == b"restart":
+                        s.request_restart(s.instance)
+                        continue
                     if event == b"reopen":
                         if not self.headless:
                             self.reopen(s.url)
                         break
+                    if re.fullmatch(rb"linked:\d{1,19}:\d{1,10}:[01]",event):
+                        self.link = event[7:].decode("ascii")
+                        event = b"linked"
                     if event in (b"linked", b"ready"):
                         result["minimized"] = event == b"linked"
                         ready.set()
@@ -203,7 +210,10 @@ class OrbHost:
                                    meterFocused=len(timer)>2, meterIssue=timer_issue,
                                    failed=failed, manual=not s.prefs["refresh"], unit=s.prefs["unit"])
                     if event == b"init" and not self.headless:
-                        payload["marker"] = marker
+                        if resume is None:
+                            payload["marker"] = marker
+                        else:
+                            payload["restoredLink"] = resume
                     if reply:
                         payload["meterReply"] = reply
                     if not reply and payload == previous:
@@ -216,7 +226,11 @@ class OrbHost:
         finally:
             ready.set()
 
-    def change(self, body):
+    def resume(self, link):
+        # Only the private launcher handoff can restore an existing window.
+        return self.change(dict(action="open",marker="0"*32),resume=link)
+
+    def change(self, body, *, resume=None):
         action = body.get("action")
         marker = body.get("marker", "")
         if action not in ("open", "close") or (action == "open" and not re.fullmatch("[0-9a-f]{32}", marker)):
@@ -239,8 +253,9 @@ class OrbHost:
             except OSError as exc:
                 raise RuntimeError("无法启动悬浮球，请检查程序文件或系统权限。") from exc
             self.child = child
+            self.link = ""
             result, ready = {}, threading.Event()
-            threading.Thread(target=self._serve, args=(child, marker, ready, result), daemon=True).start()
+            threading.Thread(target=self._serve, args=(child, marker, ready, result, resume), daemon=True).start()
             if not ready.wait(7) or "minimized" not in result or not self.active():
                 self._stop()
                 raise RuntimeError("悬浮球未能就绪，请稍后重试。")

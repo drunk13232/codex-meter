@@ -55,6 +55,29 @@ def main():
             started=api("timer",action="start",running=0)["record"][0]
             orb = api("orb",action="open",marker=secrets.token_hex(16))
             assert orb["active"] and not orb["minimized"]
+            original=api("status")
+            instance=original["instance"]
+            seen={instance}
+            for _ in range(2):
+                assert api("restart",instance=instance)==dict(restarting=True,instance=instance)
+                until=time.monotonic()+15
+                while time.monotonic()<until:
+                    time.sleep(.12)
+                    state=api("status")
+                    if state["instance"]!=instance and not state["busy"]:
+                        break
+                instance=state["instance"]
+                assert instance not in seen and not state["restarting"] and not state["restartError"]
+                seen.add(instance)
+                assert state["timers"][0]==[started,0] and state["prefs"]==original["prefs"]
+                assert state["orb"]["active"] and marker.read_text("ascii")==link
+                assert list(data.glob("*.url"))==[marker] and child.poll() is None
+            # A second EXE must still find the original lock and leave the new worker alone.
+            second=subprocess.run([str(exe),"--headless"],cwd=root,timeout=12,
+                env=dict(os.environ,METER_DATA=tmp,CODEX_HOME=str(home)),
+                creationflags=subprocess.CREATE_NO_WINDOW)
+            assert second.returncode==0 and api("status")["instance"]==instance
+            print("PASS - two service restarts, same endpoint, saved prefs, live timer, restored orb and single instance",flush=True)
             print("Hidden orb active with saved five-hour chart strip, no dashboard requests for 35 seconds",flush=True)
             time.sleep(3)
             amount = dict(input_tokens=120,cached_input_tokens=45,output_tokens=10,total_tokens=130)

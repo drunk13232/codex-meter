@@ -56,6 +56,8 @@ async function main(){
  const browser=await chromium.launch({headless:true,executablePath:process.env.EDGE_PATH||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'})
  try{
  const page=await browser.newPage({viewport:{width:1440,height:980},locale:'zh-CN',acceptDownloads:true})
+ const describeWindows=()=>page.context().pages().map(p=>p===page?'original':p.url().startsWith(base)?'another dashboard':p.url().split(':')[0])
+ page.context().on('page',()=>console.log('New page in headless test',describeWindows()))
  page.setDefaultTimeout(6000)
  const errors=[]
  page.on('pageerror',e=>{errors.push(e.message);console.log('page error',e.message)})
@@ -113,7 +115,7 @@ async function main(){
    assert.match(await el('#view').innerText(),/右键选择“返回主界面”/)
    assert.match(await el('#view').innerText(),/双环.*额度预算/)
    assert.match(await el('#view').innerText(),/实时走势.*显示到球面/)
-   assert.match(await el('#view').innerText(),/v1\.11\.0/)
+   assert.match(await el('#view').innerText(),/v1\.12\.0/)
    await showOrb('#view '+a('orb'))
    await click('#view '+a('orb'))
    await ready('.actions .orb:not(.active):not(:disabled)')
@@ -121,9 +123,48 @@ async function main(){
    await nav('overview')
    console.log('EXE orb: authenticated open, hidden native paint, one instance, tick, close and reopen from settings')
  }finally{await postOrb({action:'close'})}
+ // Check the actual window count before any export creates an Edge download target.
+ // Exercise the packaged restart through the ordinary settings form, in the same tab.
+ const before=await api('status')
+ assert.equal(page.context().pages().length,1)
+ console.log('Before restart',describeWindows())
+ const restart=(body,key=token)=>fetch(base+'api/restart',{method:'POST',headers:{'X-Meter':key},
+   body:JSON.stringify(body)})
+ assert.equal((await restart({instance:before.instance},'invalid')).status,403)
+ assert.equal((await restart({instance:before.instance,extra:true})).status,400)
+ assert.equal((await restart({instance:'stale'})).status,409)
+ await click('.foot '+a('restart'))
+ await ready('dialog[open] form')
+ await click('dialog form '+a('close'))
+ assert.equal((await api('status')).instance,before.instance)
+ await click('aside '+a('settings'));await ready('#unit')
+ await noOverflow('restart settings')
+ await capture('restart-settings')
+ await click('#view '+a('restart'))
+ await ready('dialog[open] form')
+ await capture('restart-dialog')
+ const request=page.waitForResponse(r=>r.url()===base+'api/restart')
+ const loaded=page.waitForEvent('load',{timeout:30000})
+ await click('dialog button[type=submit]')
+ assert.equal((await request).status(),202)
+ await loaded
+ await ready('#unit')
+ assert.equal(page.url(),base+'#settings')
+ console.log('After restart',describeWindows())
+ assert.equal(page.context().pages().length,1)
+ assert.match(await el('#toast').textContent(),/重启完成/)
+ const after=await api('status')
+ assert.notEqual(after.instance,before.instance)
+ assert.deepEqual(after.timers,before.timers)
+ assert.deepEqual(after.prefs,before.prefs)
+ assert.equal(after.orb.active,false)
+ assert.equal((await restart({instance:before.instance})).status,409)
+ assert.equal((await api('status')).instance,after.instance)
+ await nav('overview');await ready('.kpi')
+ console.log('Restart PASS · cancel, auth, stale request, new service, original tab and settings, timers, usable dashboard')
  // Edge drops scripted downloads in rapid bursts. Space out the requests
  // while still requiring each individual browser download to complete.
- const spaceDownloads=()=>pause(150)
+ const spaceDownloads=()=>pause(400)
  const saveReport=async ext=>{
    await spaceDownloads()
    const wait=page.waitForEvent('download')

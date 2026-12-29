@@ -56,8 +56,10 @@ nav a[aria-current]{color:var(--accent2);background:var(--pale);font-weight:600}
 .quota-row b{color:var(--text)}.quota-row .track{margin:8px 0 5px}
 .track{height:6px;display:block;border-radius:4px;background:var(--line);overflow:hidden}
 .track i{height:100%;display:block;border-radius:inherit}
-.foot{padding:14px 0 20px;border-top:1px solid var(--line);color:var(--secondary)}
-.foot button{padding:0 9px;gap:9px;font-size:13px}
+.foot{padding:14px 0 20px;border-top:1px solid var(--line);color:var(--secondary);gap:2px}
+.foot button{padding:0 4px;gap:6px;font-size:13px}
+.foot button:not([data-action=settings]){min-width:30px}
+.restart-progress{display:flex;align-items:center;gap:10px;color:var(--accent);font-weight:600}
 .foot button.active{color:var(--accent)}
 main{margin-left:var(--rail);padding:28px var(--pad) 45px;max-width:1980px}
 header{min-height:40px;margin-bottom:25px}

@@ -72,6 +72,11 @@ static class OrbTests {
             form.Apply(s);
             Check(options.ShowingChart(s) && s.Window(options.chart).Total()==1129,"return to all-project chart");
             form.Command(CardAction.Collapse);
+            form.PopulateMenu();
+            var restart=form.ContextMenuStrip.Items[form.ContextMenuStrip.Items.Count-2];
+            Check(restart.Text=="重启软件" && restart.Enabled,"native restart menu");
+            restart.PerformClick();
+            Check(!restart.Enabled && !form.Visible,"restart command sent once without opening the dashboard");
             form.Close();
         }
         return 0;

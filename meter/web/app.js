@@ -8,6 +8,7 @@ import {RankingPage} from './ranking.js'
 const $=s=>document.querySelector(s)
 const html=s=>String(s??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'","&#39;")
 const paths={
+ restart:'M12 2v9M7 5a9 9 0 1 0 10 0',
  orb:'M12 3a9 9 0 1 0 9 9M12 8a4 4 0 1 0 4 4M21 3l-6 6m0-5v5h5',
  singles:'M4 6h2m4 0h10M4 12h2m4 0h7M4 18h2m4 0h4',
  report:'M5 3h10l4 4v14H5zM14 3v5h5M8 17v-3m4 3v-6m4 6v-4',
@@ -57,6 +58,7 @@ let liveWindow='',liveSnapshot=null,liveType='chats',liveSort='end',liveMeasure=
 let timers=[],timerRevision=0,liveRevision=0,finishing=false
 let rollingRef='',picker=null,pair=null
 let orbPending=false,orbRevision=0
+let restarting=false,saving=0
 const refreshOptions=[[5,'5 秒'],[15,'15 秒'],[30,'30 秒'],[60,'1 分钟'],[300,'5 分钟'],[0,'仅手动']]
 const selectedTimer=()=>timers.find(t=>String(t[0])===liveWindow)
 const focusRef=()=>selectedTimer()?selectedTimer()[2]||'':rollingRef
@@ -110,8 +112,8 @@ function toast(s){
   const t=$('#toast');t.textContent=s;t.hidden=false
   clearTimeout(tipTimer);tipTimer=setTimeout(()=>{t.hidden=true},3500)
 }
-async function api(endpoint,body){
-  const res=await fetch('/api/'+endpoint,{method:body?'POST':'GET',headers:{'X-Meter':token,...body?{'Content-Type':'application/json'}:{}},body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(20000)})
+async function api(endpoint,body,timeout=20000){
+  const res=await fetch('/api/'+endpoint,{method:body?'POST':'GET',headers:{'X-Meter':token,...body?{'Content-Type':'application/json'}:{}},body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(timeout)})
   if(!res.ok)throw Error((await res.json()).error||'无法读取本机用量')
   return res.json()
 }
@@ -133,6 +135,7 @@ function nav(){
 }
 function init(){
   nav()
+  $('.foot [data-action=restart]').innerHTML=icon('restart',18)
   $('[data-action=sync]').innerHTML=icon('sync')
   $('[data-action=menu]').innerHTML=icon('menu',21)
   $('[data-action=export]').innerHTML=icon('export',16)+'导出<span>数据</span>'
@@ -191,13 +194,56 @@ function disconnected(err){
   $('#status').innerHTML='<i class="dot warn"></i>已断开'
   $('#banner').innerHTML=`<div class="notice">${html(err.message.includes('重新打开')?err.message:'连接中断，当前数据可能已过期。请重新打开 Codex Meter 或重试。')} ${action('retry','重试','','link')}</div>`
 }
+function reconnect(){
+  restarting=true
+  sessionStorage.setItem('meter-restarted','1')
+  location.reload()
+}
+async function restartApp(){
+  if(restarting)return
+  if(saving||orbPending||timerBusy)throw Error('请等当前操作完成后再重启。')
+  const instance=status?.instance
+  if(!instance)throw Error('还未连上本地服务，请稍后重试。')
+  restarting=true
+  const msg=dialog.querySelector('.restart-message')
+  msg.className='restart-message restart-progress spin'
+  msg.innerHTML=icon('sync',18)+'正在重启，等待本地服务就绪…'
+  for(const button of dialog.querySelectorAll('button'))button.disabled=true
+  try{
+    await api('restart',{instance},5000)
+    const until=Date.now()+20000
+    while(Date.now()<until){
+      await new Promise(resolve=>setTimeout(resolve,300))
+      const next=await api('status',null,2500).catch(()=>null)
+      if(next?.instance&&next.instance!==instance&&!next.restarting){
+        reconnect()
+        return
+      }
+    }
+    throw Error('暂时没有连上新服务。请稍后重试，或重新打开 Codex Meter。')
+  }catch(err){
+    restarting=false
+    msg.className='restart-message'
+    msg.textContent='暂时无法确认重启结果。'
+    for(const button of dialog.querySelectorAll('button'))button.disabled=false
+    throw Error(err.name==='TimeoutError'||err.name==='TypeError'?'无法连接本地服务，请重新打开 Codex Meter。':err.message)
+  }
+}
 async function poll(force=false){
+  if(restarting)return
   if(polling){forceNext=forceNext||force;return}
   polling=true
   lastPoll=Date.now()
   try{
     const last=prefs,rev=timerRevision,previous=status,orbRev=orbRevision
     const incoming=await api('status')
+    if(restarting)return
+    if(last&&previous?.instance&&incoming.instance!==previous.instance){
+      // A restart from the orb or another window must not discard an open editor.
+      if(!dialog.open&&!composing&&!saving&&!timerBusy&&!orbPending)reconnect()
+      return
+    }
+    if(incoming.restarting)return
     if(orbRev!==orbRevision)incoming.orb=status.orb
     status=incoming
     if(rev!==timerRevision||timerBusy)return
@@ -258,6 +304,12 @@ async function poll(force=false){
       else updateDiagnostics()
     }else if((prefsChanged||timersChanged||windowChanged||reportChanged)&&canRefresh)render(true)
     renderStatus()
+    if(!previous){
+      const done=sessionStorage.getItem('meter-restarted')
+      sessionStorage.removeItem('meter-restarted')
+      if(incoming.restartError)toast(incoming.restartError)
+      else if(done)toast(activeTimer(timers)?'重启完成，任务仍在计量':'重启完成')
+    }
   }catch(err){disconnected(err)}
   finally{polling=false;if(forceNext){forceNext=false;poll(true)}}
 }
@@ -268,7 +320,9 @@ function clearPrivateViews(){
   $('#view').replaceChildren();$('#filters').replaceChildren();hideTip()
 }
 async function save(change){
-  prefs=await api('settings',{...prefs,...change})
+  saving++
+  try{prefs=await api('settings',{...prefs,...change})}
+  finally{saving--}
   applyTheme()
   if(prefs.private!==data.private){
     clearPrivateViews()
@@ -854,6 +908,7 @@ function settings(){
     ${setting('外观','切换浅色、深色或跟随系统',select('theme','外观',[['light','浅色'],['dark','深色'],['system','跟随系统']],prefs.theme))}
     ${setting('数字格式','将鼠标停在数值上可查看完整数字',select('unit','数字格式',[['compact','K / M / B'],['cn','万 / 亿'],['full','完整数字']],prefs.unit))}
     ${setting('自动刷新','窗口打开后，仅检查变更的日志',select('refresh','自动刷新',refreshOptions,prefs.refresh))}
+    ${setting('重启软件','重新启动本地服务并连接当前面板。保留设置、用量记录和进行中的计量。',action('restart','重启软件','restart'))}
     ${setting('桌面悬浮球',status?.orb?.available?'左键单击圆球或窄条，展开或收起小窗。点总览中的用量可换球面数字，也可在“实时走势”选时段后点“显示到球面”。双环显示 5 小时和 7 天额度，重置时间见“额度预算”。拖动标题栏可移动，右键选择“返回主界面”。':'请使用包含悬浮球的 Windows 版 EXE。',status?.orb?.available?action('orb',status.orb.active?'关闭悬浮球':'缩小为悬浮球','orb'):'')}
     ${setting('隐私模式','在界面与新导出中隐藏项目路径、会话标题和原始 ID。',action('privacy-setting',prefs.private?'已开启 · 关闭':'开启',prefs.private?'hidden':'eye'))}
     ${setting('费用估算','按模型自定义每百万 Token 的美元单价',action('prices','管理单价','coin'))}
@@ -861,7 +916,7 @@ function settings(){
     <section class="panel source"><div class="panel-head"><h2>本机数据源</h2>${action('rebuild','重建索引','sync')}</div>
     <code>${html(data.home)}</code><p class="note">只读扫描 sessions 和 archived_sessions 中的 JSONL 与 Zstandard 压缩日志。会话名称来自 session_index.jsonl。程序只在本机提供面板，索引保存在 EXE 旁的 .meter 目录，不保存对话正文。显示时间采用系统本地时区。</p>
     <div id="diagnostics">${diagnostics()}</div></section>
-    <section class="panel"><div class="panel-head"><h2>统计口径</h2><small>Codex Meter · v1.11.0</small></div>${help()}</section>`
+    <section class="panel"><div class="panel-head"><h2>统计口径</h2><small>Codex Meter · v1.12.0</small></div>${help()}</section>`
 }
 function modal(title,body,cls=''){
   $('#tip').hidden=true
@@ -1060,7 +1115,9 @@ async function sync(full=false){
   setTimeout(()=>poll(true),450)
 }
 async function act(id,key){
+  if(restarting)return
   if(id==='menu')return document.body.classList.toggle('opened')
+  if(id==='restart')return form('重启 Codex Meter？','<p class="restart-message">将重启本地服务并重新加载当前页面。已保存的设置和计量记录会保留，正在进行的计量会继续。</p>',restartApp,'','立即重启')
   if(id==='close')return dialog.close()
   if(id==='retry')return poll(true)
   if(id==='orb')return toggleOrb()
@@ -1282,6 +1339,7 @@ window.addEventListener('scroll',hideTip,{passive:true})
 matchMedia('(prefers-color-scheme:dark)').addEventListener('change',applyTheme)
 dialog.addEventListener('close',()=>{if(!dialog.open){openChat=null;inspection=null;chatPage=0;chatRole='';picker=null;pair=null;dialog.replaceChildren()}})
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)poll()})
+dialog.addEventListener('cancel',e=>{if(restarting)e.preventDefault()})
 const reports=new Reports({action,icon,tabs,html,api,saveBlob,render})
 const ranking=new RankingPage({action,icon,tabs,html,api,dialog,modal,form,select,download,
   track,whole,percent,kinds,strip,pager,render})

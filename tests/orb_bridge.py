@@ -55,6 +55,7 @@ def main():
                     worker.join(timeout=5)
                     child.stderr.close()
             assert not worker.is_alive() and result==dict(minimized=False)
+            assert app.restarting.is_set(), "the native restart command should reach the service"
             until=time.monotonic()+10
             while app.index.status["busy"] and time.monotonic()<until:
                 time.sleep(.05)
@@ -62,7 +63,7 @@ def main():
             expected=[[at,at+2000]]
             assert app.timers.entries==Measurements(app.index.db).entries==expected
             assert sum(r[7] for r in activity(app.index,at,at+2000)["rows"])==130
-            print("PASS - native card -> service -> saved timer -> live usage: 130 tokens, one start, one stop")
+            print("PASS - native restart menu -> service, saved timer -> live usage: 130 tokens, one start, one stop")
 
 
 if __name__=="__main__":

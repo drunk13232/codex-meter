@@ -14,7 +14,7 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("Codex Meter · 悬浮球")]
-[assembly: System.Reflection.AssemblyVersion("1.11.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.12.0.0")]
 
 sealed class DayDetail {
     public long fresh { get; set; }
@@ -94,6 +94,7 @@ sealed class Stats {
     public bool busy { get; set; }
     public string unit { get; set; }
     public string marker { get; set; }
+    public string restoredLink { get; set; }
 
     public bool Running { get { return meterStart>0 && meterEnd==0; } }
 
@@ -824,6 +825,24 @@ static class Native {
             return true;
         }
 
+        public string Ticket() {
+            return window.ToInt64()+":"+owner+":"+(maximized?"1":"0");
+        }
+
+        public bool Resume(string ticket) {
+            string[] fields=ticket.Split(':');
+            long handle;
+            uint pid,actual;
+            if (fields.Length!=3 || !long.TryParse(fields[0],out handle) || !uint.TryParse(fields[1],out pid)) return false;
+            var target=new IntPtr(handle);
+            if (target==IntPtr.Zero || GetWindowThreadProcessId(target,out actual)==0 || actual!=pid ||
+                !Title(target).Contains("Codex Meter")) return false;
+            window=target;
+            owner=pid;
+            maximized=fields[2]=="1";
+            return true;
+        }
+
         public bool Restore() {
             uint pid;
             if (window == IntPtr.Zero || GetWindowThreadProcessId(window,out pid) == 0 || pid != owner
@@ -1014,8 +1033,9 @@ sealed class OrbForm : Form {
         if (!initial) return;
         if (!hidden) Show();
         // Only a successfully painted, visible orb can request minimization.
-        bool linked = !hidden && Visible && dashboard.Minimize(stats.marker);
-        Send(linked ? "linked" : "ready");
+        bool linked = !hidden && Visible && (stats.restoredLink==null ?
+            dashboard.Minimize(stats.marker) : dashboard.Resume(stats.restoredLink));
+        Send(linked ? "linked:"+dashboard.Ticket() : "ready");
         tick.Start();
     }
 
@@ -1173,6 +1193,15 @@ sealed class OrbForm : Form {
             menu.Items.Add(expanded?"收起小窗":"展开小窗",null,delegate {TogglePanel();});
         }
         menu.Items.Add(new ToolStripSeparator());
+        var restart=new ToolStripMenuItem("重启软件") {Enabled=!ui.waiting};
+        restart.Click+=delegate {
+            if (ui.waiting) return;
+            restart.Enabled=false;
+            ui.notice="正在重启…";
+            Render();
+            Send("restart");
+        };
+        menu.Items.Add(restart);
         menu.Items.Add("关闭悬浮球",null,delegate { Close(); });
     }
 

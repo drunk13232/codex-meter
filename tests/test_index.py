@@ -44,6 +44,37 @@ def record(response,amount,counter,sec=1,model="test-model"):
 
 
 class TestIndex(unittest.TestCase):
+    def test_restart_through_orb_preserves_history_and_binding(self):
+        with Dashboard(self.home,self.index.db.parent) as service:
+            start=service.measure("start",0)["record"][0]
+            self.assertFalse(service.request_restart("stale"))
+            self.assertFalse(service.restarting.is_set())
+            child=service.orb.child=MagicMock()
+            child.poll.return_value=0
+            child.stdout.__iter__.return_value=[b"init",b"linked:42:175:1",b"restart",b"restart"]
+            result={}
+            service.orb._serve(child,"a"*32,Event(),result)
+            self.assertEqual(result,{"minimized":True})
+            self.assertEqual(service.orb.link,"42:175:1")
+            self.assertTrue(service.restarting.is_set())
+            with self.assertRaises(ValueError):
+                service.measure("stop",start)
+            self.assertEqual(Measurements(self.index.db).entries,[[start,0]])
+            with patch.object(service.index,"start") as scan:
+                service.sync()
+                scan.assert_not_called()
+        with Dashboard(self.home,self.index.db.parent) as successor:
+            child=successor.orb.child=MagicMock()
+            child.poll.return_value=0
+            child.stdout.__iter__.return_value=[b"init",b"linked:42:175:1"]
+            successor.orb._serve(child,"b"*32,Event(),{},resume=service.orb.link)
+            frame=json.loads(child.stdin.write.call_args_list[0].args[0])
+            self.assertEqual(frame["restoredLink"],"42:175:1")
+            self.assertNotIn("marker",frame)
+            self.assertNotIn("restoredLink",successor.orb.status())
+            self.assertEqual(frame["meterStart"],start)
+            self.assertNotEqual(service.instance,successor.instance)
+
     def test_orb_timer_commands_and_stale_stop(self):
         start=int(NOW.timestamp()*1000)
         self.f.write_bytes(self.meta+self.ctx+b"".join(
