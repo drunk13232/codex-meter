@@ -13,6 +13,7 @@ from indexer import Index, connect
 from report import overview, detail, store_prefs, load_prefs, report_edges
 from parse import BLOCK, scan_file
 from activity import Measurements, activity
+from ranking import Ranking, PAGE
 
 NOW = datetime.now().astimezone().replace(hour=12, minute=0, second=0, microsecond=0)
 
@@ -38,6 +39,62 @@ def record(response,amount,counter,sec=1,model="test-model"):
 
 
 class TestIndex(unittest.TestCase):
+    def ranking(self, rows):
+        with closing(connect(self.index.db)) as c:
+            c.executemany("INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?,?,?)", rows)
+            c.commit()
+        return Ranking(self.index), {"from":str(NOW.date()),"until":str((NOW+timedelta(days=1)).date()),
+                                     "version":self.index.status["version"],"metric":"total"}
+
+    def test_rank_cross_session_and_percentiles(self):
+        ms = int(NOW.timestamp()*1000)
+        rows = [(1+i%2,i,ms+i,'test',i,i//2,2,1,i+2,0,0) for i in range(1,102)]
+        ranking, req = self.ranking(rows)
+        result = ranking.read(req)
+        self.assertEqual(result["items"], [list(r) for r in rows[::-1][:PAGE]])
+        summary = result["summary"]
+        self.assertEqual((summary["count"],summary["median"],summary["p90"],summary["maximum"]),(101,53,93,103))
+        self.assertEqual(summary["bands"][1],dict(count=2,amount=205))
+        self.assertEqual(summary["bands"][10]["count"],11)
+        self.assertEqual(summary["amount"],sum(r[8] for r in rows))
+        cached = ranking.rows
+        self.assertEqual(ranking.read(dict(req,top=1))["items"],result["items"][:2])
+        self.assertEqual(ranking.read(dict(req,page=50))["items"],[list(rows[0])])
+        self.assertEqual(ranking.read(dict(req,limit=10000))["items"],[list(r) for r in rows[::-1]])
+        self.assertIs(cached, ranking.rows)
+        self.index.status["version"] += 1
+        self.assertEqual(ranking.read(req),dict(changed=True))
+        req["version"] += 1
+        ranking.read(req)
+        self.assertIsNot(cached,ranking.rows)
+
+    def test_rank_boundaries_filters_context_and_ties(self):
+        lo = int(NOW.replace(hour=0).timestamp()*1000)
+        hi = int((NOW+timedelta(days=1)).replace(hour=0).timestamp()*1000)
+        rows = [(1,i,lo,'a',100,25,10,2,110,0,0) for i in range(10)]
+        rows += [(1,10,lo,'b',8,8,11,3,19,0,0),(1,11,hi-1,'a',0,0,90,60,90,0,0),
+                 (2,1,lo,'a',100,25,10,2,110,0,0),(2,2,lo+1,'a',100,25,10,2,110,0,0),
+                 (1,12,hi,'a',999,0,0,0,999,0,0),(1,13,lo-1,'a',999,0,0,0,999,0,0)]
+        ranking, req = self.ranking(rows)
+        self.assertEqual(ranking.read(req)["count"],14)
+        self.assertEqual([r[1] for r in ranking.read(req)["items"][:3]],[2,0,1])
+        scope = dict(req,model='a',ids=[1],metric='net',minimum=85,hit=25)
+        result = ranking.read(scope)
+        self.assertEqual(result["summary"]["amount"],850)
+        self.assertEqual(result["count"],10)
+        self.assertEqual(ranking.read(dict(scope,hit=24))["count"],0)
+        self.assertEqual(ranking.read(dict(scope,minimum=86))["count"],0)
+        self.assertEqual(ranking.read(dict(scope,rank=5))["items"],[list(r) for r in rows[1:8]])
+        self.assertEqual(ranking.read(dict(scope,rank=10))["items"][-1],list(rows[11]))
+        self.assertIsNone(ranking.read(dict(req,ids=[]))["summary"]["median"])
+        self.assertEqual(ranking.read(dict(req,metric="reason"))["items"][0][1],11)
+        self.assertEqual(ranking.read(dict(req,metric="output"))["summary"]["maximum"],90)
+        self.assertEqual(ranking.read(dict(req,metric="fresh"))["summary"]["maximum"],75)
+        for change in [dict(metric="unknown"),dict(top=2),dict(hit=101),dict(ids=[True]),
+                       dict(page=-1),dict(limit=10001),dict(rank=15),dict(until=req["from"]),dict(minimum=-1)]:
+            with self.assertRaises((KeyError,ValueError)):
+                ranking.read({**req,**change})
+
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory()
         self.home=Path(self.tmp.name)/"home"

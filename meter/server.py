@@ -20,9 +20,11 @@ from urllib.parse import urlsplit, parse_qs
 from indexer import home, data_dir, Index, database
 from report import overview, detail, load_prefs, store_prefs, report_edges
 from activity import Measurements, activity, now_ms
+from ranking import Ranking
 
 ASSETS = {"/":"index.html", "/app.js":"app.js", "/stats.js":"stats.js", "/trace.js":"trace.js", "/live.js":"live.js",
           "/measure.js":"measure.js","/digest.js":"digest.js","/poster.js":"poster.js","/reports.js":"reports.js",
+          "/ranking.js":"ranking.js",
           "/style.css":"style.css", "/mark.svg":"mark.svg"}
 TYPES = {".html":"text/html; charset=utf-8", ".js":"text/javascript; charset=utf-8",
          ".css":"text/css; charset=utf-8", ".svg":"image/svg+xml"}
@@ -54,6 +56,7 @@ class Dashboard(ThreadingHTTPServer):
         self.data = data
         self.prefs = load_prefs(data)
         self.index = Index(root, data)
+        self.ranking = Ranking(self.index)
         self.timers = Measurements(self.index.db)
         self.timer_lock = threading.Lock()
         self.sync_queued = False
@@ -141,9 +144,12 @@ class Handler(BaseHTTPRequestHandler):
             s.last_client = time.monotonic()
             if post:
                 n = int(self.headers.get("Content-Length","0"))
-                if n < 0 or n > 131072:
+                if n < 0 or n > (2097152 if url.path == "/api/ranking" else 131072):
                     return self.send({},413)
                 body = json.loads(self.rfile.read(n) or b"{}")
+                if url.path == "/api/ranking":
+                    result = s.ranking.read(body)
+                    return self.send(gzip.compress(encode(result),compresslevel=2),zipped=True)
                 if url.path == "/api/settings":
                     with s.lock:
                         s.prefs = store_prefs(s.data,body)

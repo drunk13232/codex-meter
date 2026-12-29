@@ -3,10 +3,12 @@ import {traceReport,traceExport,traceView,traceTypes,traceMetrics,spanLabel,trac
 import {windows,activeTimer,duration,stamp,interval,decodeActivity,liveReport,sliceOf,liveRanges,liveView,pointText,livePageSize} from './live.js'
 import {candidates,pickList,comparison,comparisonView,pairOptions,comparisonCsv} from './measure.js'
 import {Reports} from './reports.js'
+import {RankingPage} from './ranking.js'
 
 const $=s=>document.querySelector(s)
 const html=s=>String(s??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'","&#39;")
 const paths={
+ singles:'M4 6h2m4 0h10M4 12h2m4 0h7M4 18h2m4 0h4',
  report:'M5 3h10l4 4v14H5zM14 3v5h5M8 17v-3m4 3v-6m4 6v-4',
  threads:'M7 3h10v6H7zM12 9v4M6 16v-3h12v3M3 16h6v5H3zM15 16h6v5h-6z',
  home:'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
@@ -39,7 +41,7 @@ const paths={
  trend:'M3 17l6-6 4 4 8-10m-6 0h6v6',
 }
 const icon=(k,w=18)=>`<svg class="i" width="${w}" height="${w}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${paths[k]}"/></svg>`
-const pages={overview:['用量总览','home'],live:['实时用量','clock'],calendar:['活跃日历','calendar'],report:['用量报告','report'],trace:['用量追踪','trend'],chats:['对话分析','threads'],sessions:['会话明细','chat'],projects:['项目分析','folder'],models:['模型分析','box'],cost:['额度与费用','coin'],settings:['设置与数据','gear']}
+const pages={overview:['用量总览','home'],live:['实时用量','clock'],calendar:['活跃日历','calendar'],report:['用量报告','report'],trace:['用量追踪','trend'],singles:['单次用量','singles'],chats:['对话分析','threads'],sessions:['会话明细','chat'],projects:['项目分析','folder'],models:['模型分析','box'],cost:['额度与费用','coin'],settings:['设置与数据','gear']}
 const colors=['#555bea','#17b79c','#f49a45','#8a61d9','#388be5','#e85b83']
 const metrics={total:'总 Token',input:'输入 Token',output:'输出 Token',hit:'缓存命中率',net:'去缓存用量',cache:'缓存输入',fresh:'未缓存输入',reason:'推理输出',count:'用量记录',active:'活跃会话',peak:'单次峰值',avg:'平均每次',cost:'估算费用'}
 const kinds=['主会话','子代理','自动审核']
@@ -211,6 +213,7 @@ async function poll(force=false){
 }
 function clearPrivateViews(){
   reports.reset()
+  ranking.reset()
   filters.project='';query='';traceResult=null;inspection=null;liveSnapshot=null
   $('#view').replaceChildren();$('#filters').replaceChildren();hideTip()
 }
@@ -259,6 +262,13 @@ function render(preserve=false){
     lastAnalysis=signature
   }
   nav();filterBar();limitRail()
+  if(page==='singles'){
+    const button=$('[data-action=export]')
+    button.disabled=true
+    return ranking.mount($('#view'),data,a,filters).then(()=>{
+      if(page==='singles')button.disabled=!ranking.snapshot
+    })
+  }
   if(page==='report'){
     reports.mount($('#view'),data,a,filters,prefs,status)
     if(focus)document.getElementById(focus)?.focus({preventScroll:true})
@@ -286,6 +296,7 @@ function switchLive(key){
 async function changeTimer(action,ref=''){
   if(timerBusy)return
   timerBusy=true
+  let openingLive=false
   try{
     const result=await api('timer',{action,running:activeTimer(timers),ref,
       start:selectedTimer()?.[0],prior:focusRef()})
@@ -295,14 +306,17 @@ async function changeTimer(action,ref=''){
     if(action==='start')rollingRef=''
     if(dialog.open)dialog.close()
     listPage=0
-    if(page!=='live'&&action==='start')navigate('live')
+    openingLive=page!=='live'&&action==='start'
+    if(openingLive)navigate('live')
   }catch(err){
     if(dialog.open)dialog.close()
     throw err
   }finally{
     timerBusy=false;timerRevision++
     if(page==='live')render()
-    poll(polling)
+    // The live route already fetches the new timer. A second forced refresh
+    // here used to replace the stop button immediately after it appeared.
+    if(!openingLive)poll(polling)
   }
 }
 function chooseFocus(){
@@ -795,7 +809,7 @@ function settings(){
     <section class="panel source"><div class="panel-head"><h2>本机数据源</h2>${action('rebuild','重建索引','sync')}</div>
     <code>${html(data.home)}</code><p class="note">只读扫描 sessions 和 archived_sessions 中的 JSONL 与 Zstandard 压缩日志。会话名称来自 session_index.jsonl。程序只在本机提供面板，索引保存在 EXE 旁的 .meter 目录，不保存对话正文。显示时间采用系统本地时区。</p>
     <div id="diagnostics">${diagnostics()}</div></section>
-    <section class="panel"><div class="panel-head"><h2>统计口径</h2><small>Codex Meter · v1.5</small></div>${help()}</section>`
+    <section class="panel"><div class="panel-head"><h2>统计口径</h2><small>Codex Meter · v1.6</small></div>${help()}</section>`
 }
 function modal(title,body,cls=''){
   $('#tip').hidden=true
@@ -813,7 +827,12 @@ function form(title,fields,submit,cls='',caption='确定'){
     e.preventDefault()
     const btn=f.querySelector('[type=submit]')
     btn.disabled=true
-    try{await submit(new FormData(f));dialog.close()}catch(err){$('#err').textContent=err.message;btn.disabled=false}
+    try{
+      await submit(new FormData(f))
+      if(f.isConnected)dialog.close()
+    }catch(err){
+      if(f.isConnected){f.querySelector('#err').textContent=err.message;btn.disabled=false}
+    }
   }
 }
 function projectFilter(){
@@ -926,6 +945,7 @@ function saveBlob(blob,name){
   setTimeout(()=>URL.revokeObjectURL(url),20000)
 }
 function exportDialog(){
+  if(page==='singles')return ranking.export()
   if(page==='trace'){
     if(!data.rows.length||!traceResult?.rows.length)return toast('当前没有可导出的追踪记录')
     const snapshot=traceResult
@@ -992,6 +1012,7 @@ async function act(id,key){
   if(id==='close')return dialog.close()
   if(id==='retry')return poll(true)
   if(!data)return
+  if(id.startsWith('single-'))return ranking.command(id,key)
   if(id==='report-peak'){
     inspection=reports.peakScope(data,filters,prefs)
     if(inspection)inspectSessions()
@@ -1067,7 +1088,7 @@ async function act(id,key){
         ()=>{filters.kind=$('#kind').value;filters.archive=$('#archive').value;listPage=0;render()},'','应用筛选')
       break
     case 'clear':Object.assign(filters,{project:'',model:'',kind:'',archive:''});resetTable();render();break
-    case 'reset':filters={...defaultFilters(),range:'all'};resetTable();resetPeriod();break
+    case 'reset':filters={...defaultFilters(),range:'all'};ranking.reset();resetTable();resetPeriod();break
     case 'kpi':metric=key;if(key==='net'||key==='total')rankBy=key;render();break
     case 'split':splitMode=key;render();break
     case 'role':filters.kind=key;navigate('sessions');break
@@ -1196,6 +1217,7 @@ document.addEventListener('keydown',e=>{
 window.addEventListener('hashchange',()=>{
   if(dialog.open)dialog.close()
   const next=route()
+  if(next!=='singles')ranking.reset()
   if(next!=='report')reports.reset()
   if(next!=='trace'){traceFocus=null;traceBase='';traceResult=null;traceTimeline=[]}
   else if(!traceFocus){traceMetric=traceMetrics.includes(metric)?metric:rankBy;traceSort='impact'}
@@ -1208,6 +1230,8 @@ matchMedia('(prefers-color-scheme:dark)').addEventListener('change',applyTheme)
 dialog.addEventListener('close',()=>{if(!dialog.open){openChat=null;inspection=null;chatPage=0;chatRole='';picker=null;pair=null;dialog.replaceChildren()}})
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)poll()})
 const reports=new Reports({action,icon,tabs,html,api,saveBlob,render})
+const ranking=new RankingPage({action,icon,tabs,html,api,dialog,modal,form,select,download,
+  track,whole,percent,kinds,strip,pager,render})
 init();resetTable();poll(true)
 setInterval(()=>{if($('#elapsed'))$('#elapsed').textContent=duration(Date.now()-activeTimer(timers))},1000)
 setInterval(()=>{if(!document.hidden||Date.now()-lastPoll>45000)poll(false)},2500)

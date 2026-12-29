@@ -7,8 +7,29 @@ using System.Windows.Forms;
 using System.Threading;
 [assembly: AssemblyTitle("Codex Meter")]
 [assembly: AssemblyDescription("Local Codex usage dashboard")]
-[assembly: AssemblyVersion("1.5.0.0")]
+[assembly: AssemblyVersion("1.6.0.0")]
 class Launcher {
+    static bool Complete(string folder) {
+        return File.Exists(Path.Combine(folder, "pythonw.exe")) &&
+               File.Exists(Path.Combine(folder, "meter", "server.py"));
+    }
+
+    static void InstallRuntime(string tmp, string bundle) {
+        // Windows may briefly hold a newly extracted file without delete
+        // sharing. Retry only the atomic directory move, never extraction.
+        for (int attempt = 0; ; attempt++) {
+            try {
+                Directory.Move(tmp, bundle);
+                return;
+            } catch (IOException ex) {
+                if (Complete(bundle)) return; // another launcher finished first
+                int code = ex.HResult & 65535;
+                if (attempt >= 8 || (code != 5 && code != 32 && code != 33)) throw;
+            }
+            Thread.Sleep(Math.Min(400, 50 * (attempt + 1)));
+        }
+    }
+
     [STAThread]
     static int Main(string[] args) {
         try {
@@ -18,14 +39,13 @@ class Launcher {
             data = Path.GetFullPath(data);
             Directory.CreateDirectory(data);
             string bundle = Path.Combine(data, "runtime-__VERSION__");
-            if (!File.Exists(Path.Combine(bundle,"pythonw.exe")) || !File.Exists(Path.Combine(bundle, "meter", "server.py"))) {
+            if (!Complete(bundle)) {
                 string tmp = Path.Combine(data, "unpack-" + Guid.NewGuid().ToString("N"));
                 using (var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("payload.zip"))
                 using (var zip = new ZipArchive(stream,ZipArchiveMode.Read)) {
                     zip.ExtractToDirectory(tmp);
                 }
-                try { Directory.Move(tmp, bundle); }
-                catch (IOException) { if (!File.Exists(Path.Combine(bundle,"pythonw.exe"))) throw; }
+                InstallRuntime(tmp, bundle);
             }
             bool test = Array.IndexOf(args, "--headless") >= 0;
             var start = new ProcessStartInfo(Path.Combine(bundle,"pythonw.exe"),
