@@ -1,15 +1,57 @@
 """Windows integration test for a bundled orb with no browser clients."""
 from datetime import datetime
+from contextlib import closing
 import gzip
 import json
 import os
 from pathlib import Path
 import re
 import secrets
+import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 from urllib.request import Request, build_opener, ProxyHandler
+
+
+def soak(data, current, api, instance):
+    """Ten wall-clock minutes without HTTP traffic. Read the index independently."""
+    api("settings",**dict(api("status")["prefs"],refresh=5))
+    started=api("timer",action="start",running=0)["record"][0]
+    db=next(data.glob("*.sqlite3"))
+    begin=time.monotonic()
+    delays=[]
+    print("Soak started: open writer, 5 s auto refresh, hidden native orb, no dashboard requests",flush=True)
+    with current.open("ab",buffering=0) as writer, closing(sqlite3.connect(db.as_uri()+"?mode=ro",uri=True)) as reader:
+        for i in range(1,101):
+            time.sleep(max(0,begin+(i-1)*6-time.monotonic()))
+            event=dict(type="token_usage_record",timestamp=datetime.now().astimezone().isoformat(),
+                       payload=dict(response_id="steady-"+str(i),model="demo",thread_id="abc",
+                                    usage=dict(input_tokens=100,output_tokens=20,total_tokens=120)))
+            row=(json.dumps(event)+"\n").encode()
+            writer.write(row[:60])
+            time.sleep(.15)
+            writer.write(row[60:])
+            sent=time.monotonic()
+            while True:
+                seen=reader.execute("SELECT count(*),sum(total) FROM events").fetchone()
+                delay=time.monotonic()-sent
+                if seen==(2+i,260+120*i):
+                    break
+                assert delay<13 and seen==(1+i,260+120*(i-1)),(i,seen,delay)
+                time.sleep(.2)
+            delays.append(delay)
+            if i%20==0:
+                print(f"  {i}/100 updates, elapsed {time.monotonic()-begin:.1f}s, max delay {max(delays):.2f}s",flush=True)
+        time.sleep(max(0,begin+600-time.monotonic()))
+        state=api("status")
+        assert state["orb"]["active"] and state["instance"]==instance
+        assert not state["error"] and not state["failed"] and state["timers"][0]==[started,0]
+        assert sum(r[7] for r in api("data")["rows"])==12260
+        live=api("live?window="+str(started)+"&version="+str(state["version"]))
+        assert sum(r[7] for r in live["rows"])==12000
+    print(f"PASS - {time.monotonic()-begin:.1f}s, 100 appends, 12000 new tokens, max delay {max(delays):.2f}s",flush=True)
 
 
 def main():
@@ -116,6 +158,8 @@ def main():
             assert api("status")["orb"]["active"]
             assert api("status")["timers"][0]==stopped
             print("PASS - orb kept service alive, open writer automatic 130 then manual 260 twice, same service",flush=True)
+            if "--soak" in sys.argv:
+                soak(data,current,api,instance)
         finally:
             if child.poll() is None:
                 api("orb",action="close")

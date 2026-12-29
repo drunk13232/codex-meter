@@ -52,6 +52,13 @@ static class OrbTests {
                 } while (update.busy);
                 Check(form.CompactPanel && !form.Visible && !update.failed && update.dayDetail.count==4 &&
                       update.Amount(0)==480 && update.Amount(3)==480,"open writer visible on compact panel");
+                Check(update.latest.Length==4 && update.Amount(Options.Latest)==120 && update.Last.fresh==100 &&
+                      update.Last.output==20 && update.Last.cached==0,"latest four response details cross the pipe");
+                form.Command(CardAction.Responses);
+                form.Command(CardAction.ShowLatest);
+                Check(form.CurrentTab==CardAction.Responses && !form.CompactPanel &&
+                      Options.Load(Path.Combine(Environment.GetEnvironmentVariable("METER_DATA"),"orb.json")).ShowingLatest(update),
+                      "compact shortcut to latest response on face");
             }
             form.Close();
         }
@@ -205,6 +212,17 @@ static class OrbTests {
             form.Apply(new Stats {today=1200,updated=234567000});
             form.TogglePanel();
             Check(form.CompactPanel && Options.Load(miniFile).metric==6,"restore compact preference and quota");
+            form.Command(CardAction.Responses);
+            Check(form.CurrentTab==CardAction.Responses && !form.CompactPanel,"compact shortcut");
+            form.Command(CardAction.ShowLatest);
+            var latestOptions=Options.Load(miniFile);
+            Check(latestOptions.ShowingLatest(new Stats()) && !latestOptions.ShowingLatest(new Stats {meterStart=10}),
+                  "latest face yields to active timer");
+            form.Command(CardAction.Collapse);
+            form.TogglePanel();
+            Check(form.CurrentTab==CardAction.Responses,"retain recent tab on reopen");
+            form.Command(CardAction.ShowLatest);
+            Check(Options.Load(miniFile).metric==0,"restore daily total from latest face");
             form.Close();
         }
         using (var form = new OrbForm(true,dock)) {
@@ -344,7 +362,8 @@ static class OrbTests {
         Check(ui.Hit(new Point(80,132))==CardAction.ShortQuota && ui.Hit(new Point(260,206))==CardAction.WeekQuota,
               "quota tab click areas");
         var smallUi=new CardState {compact=true,tab=CardAction.Trends};
-        Check(smallUi.Bucket(new Point(60,180))==-1 && smallUi.Hit(new Point(160,112))==CardAction.None,
+        Check(smallUi.Bucket(new Point(60,180))==-1 && smallUi.Hit(new Point(160,112))==CardAction.Responses &&
+              smallUi.Hit(new Point(160,124))==CardAction.None,
               "no full-size actions behind compact view");
         foreach (var p in new [] {new Point(-2000,-500),new Point(-100,600),new Point(-900,0)})
         foreach (float scale in new [] {1f,1.25f,1.5f,2f})
@@ -356,7 +375,8 @@ static class OrbTests {
             var b=Placement.At(p,size,scale*setting.CardScale,work,true);
             var c=Placement.At(p,size,scale*setting.CardScale,work,true,smallUi.Height);
             foreach (var action in new [] {CardAction.Compact,CardAction.Refresh,CardAction.Collapse,
-                     CardAction.Meter,CardAction.Today,CardAction.RecentFive,CardAction.ShortQuota,CardAction.WeekQuota}) {
+                     CardAction.Meter,CardAction.Today,CardAction.RecentFive,CardAction.ShortQuota,CardAction.WeekQuota,
+                     CardAction.Responses}) {
                 var rect=smallUi.Bounds(action);
                 var point=new Point(c.card.Left+(rect.Left+rect.Width/2)*c.card.Width/OrbArt.CardW,
                                     c.card.Top+(rect.Top+rect.Height/2)*c.card.Height/smallUi.Height);
@@ -368,7 +388,8 @@ static class OrbTests {
                   "compact placement anchored and visible");
             Check(a.card.IsEmpty && !b.card.IsEmpty,"hover");
             for (int i=1;i<CardState.Buttons.Length;i++) {
-                ui.tab=i==(int)CardAction.FlipQuota ? CardAction.Quotas : i>=(int)CardAction.Today ?
+                ui.tab=i==(int)CardAction.ShowLatest ? CardAction.Responses :
+                       i==(int)CardAction.FlipQuota ? CardAction.Quotas : i>=(int)CardAction.Today ?
                        CardAction.Overview : i>=(int)CardAction.Five ? CardAction.Trends : CardAction.Details;
                 var r=CardState.Buttons[i];
                 var center=new Point(b.card.Left+(r.Left+r.Width/2)*b.card.Width/OrbArt.CardW,
@@ -480,6 +501,40 @@ static class OrbTests {
         Check(new Stats {updated=1}.LastUsage=="今日暂无用量" &&
               new Stats {queued=true}.Status=="刷新已排队","empty and pending status");
         var miniCard=new Rectangle(0,0,OrbArt.CardW*2,OrbArt.SmallH*2);
+        s.latest=new [] {
+            new ResponseUsage {at=(now-17)*1000,total=22340,fresh=4620,cached=16384,output=1336},
+            new ResponseUsage {at=(now-348)*1000,total=19048,fresh=3125,cached=15360,output=563},
+            new ResponseUsage {at=(now-467)*1000,total=13680,fresh=2050,cached=10240,output=1390},
+            new ResponseUsage {at=(now-671)*1000,total=42000,fresh=6168,cached=32768,output=3064},
+            new ResponseUsage {at=(now-1440)*1000,total=7102,fresh=1136,cached=5120,output=846}
+        };
+        Check(s.Amount(Options.Latest)==22340 && s.Last.Age(now)=="17 秒前" &&
+              s.Last.Age(now+43)=="1 分钟前" && new Stats().Amount(Options.Latest)==null,"exact latest vs absent");
+        var stale=new Stats {refreshSeconds=30,updated=(now-71)*1000};
+        Check(stale.Late(now) && !stale.Late(now-1),"late auto scan only after tolerance");
+        stale.manual=true;
+        Check(!stale.Late(now),"manual mode is never overdue");
+        var recentUi=new CardState {tab=CardAction.Responses};
+        using (var bitmap=OrbArt.Paint(s,new Options {metric=Options.Latest},disc,card,now,true,recentUi))
+        using (var preview=new Bitmap(bitmap.Width+64,bitmap.Height+48))
+        using (var g=Graphics.FromImage(preview)) {
+            g.Clear(Color.FromArgb(239,242,251));
+            g.DrawImageUnscaled(bitmap,32,24);
+            preview.Save(Path.Combine(dir,"orb-recent.png"),ImageFormat.Png);
+        }
+        using (var preview=new Bitmap(960,190))
+        using (var g=Graphics.FromImage(preview)) {
+            g.Clear(Color.FromArgb(239,242,251));
+            for(int i=0;i<4;i++) {
+                var cfg=new Options {metric=Options.Latest,size=i==0?0:1,shape=i==0?1:2};
+                var sample=i==2?new Stats {updated=now*1000}:i==3?
+                    new Stats {updated=(now-90)*1000,refreshSeconds=30,latest=s.latest}:s;
+                var size=cfg.Footprint(i==0?1.6f:1.9f);
+                using (var bitmap=OrbArt.Paint(sample,cfg,new Rectangle(Point.Empty,size),Rectangle.Empty,now,true))
+                    g.DrawImageUnscaled(bitmap,240*i+(240-size.Width)/2,(190-size.Height)/2);
+            }
+            preview.Save(Path.Combine(dir,"orb-latest-states.png"),ImageFormat.Png);
+        }
         var miniDisc=new Rectangle(miniCard.Right,miniCard.Height/2-120,240,240);
         using (var bitmap=OrbArt.Paint(s,new Options {compact=true,metric=5,remaining=true},miniDisc,miniCard,now,true))
         using (var preview=new Bitmap(bitmap.Width+64,bitmap.Height+48))

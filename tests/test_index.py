@@ -44,6 +44,20 @@ def record(response,amount,counter,sec=1,model="test-model"):
 
 
 class TestIndex(unittest.TestCase):
+    def test_resume_after_long_pause_then_normal_idle_exit(self):
+        with Dashboard(self.home,self.index.db.parent,headless=True) as service:
+            service.sync=MagicMock()
+            wake=service.last_client+3600
+            with patch.object(service,"shutdown"),patch("server.time.monotonic",return_value=wake) as clock:
+                service.service_actions()
+                self.assertFalse(service.stopping)
+                service.sync.assert_called_once_with()
+                service.prefs["refresh"]=0
+                for second in range(1,182):
+                    clock.return_value=wake+second
+                    service.service_actions()
+                self.assertTrue(service.stopping and service.index.cancel.is_set())
+
     def test_restart_through_orb_preserves_history_and_binding(self):
         with Dashboard(self.home,self.index.db.parent) as service:
             start=service.measure("start",0)["record"][0]
@@ -189,6 +203,54 @@ class TestIndex(unittest.TestCase):
         self.assertEqual([r["windows"][2]["bars"][-1] for r in frames],[100,0,0,0])
         self.assertEqual([sum(r["windows"][2]["bars"]) for r in frames],[100,100,0,0])
         self.assertEqual([r["windows"][2]["previous"] for r in frames],[0,0,100,0])
+        self.assertEqual([len(r["latest"]) for r in frames],[1,1,0,0])
+
+    def test_orb_latest_five_ties_future_and_no_identifiers(self):
+        # Equal timestamps keep file/sequence order. A record on the exact
+        # upper cut becomes eligible without waiting for another log append.
+        self.f.write_bytes(self.meta+self.ctx+b"".join(
+            record("sensitive-"+str(i),usage(100+i,20,10),None,sec,model="private-model")
+            for i,sec in enumerate([-3601,-3600,-125,-60,-2,-2,-1,0])))
+        self.scan()
+        t=int(NOW.timestamp()*1000)
+        service=SimpleNamespace(index=self.index,prefs=dict(refresh=5,unit="compact"),sync_queued=False,timer_state=lambda:((),False))
+        host=OrbHost(service,self.fail,headless=True)
+        child=host.child=MagicMock()
+        child.stdout.__iter__.return_value=[b"init",b"tick",b"tick",b"tick"]
+        with patch("orb.now_ms",side_effect=[t,t+1,t+3600000,t+3600001]):
+            host._serve(child,"a"*32,Event(),{})
+        frames=[json.loads(call.args[0]) for call in child.stdin.write.call_args_list]
+        self.assertEqual([[r["total"] for r in frame["latest"]] for frame in frames],
+                         [[116,115,114,113,112],[117,116,115,114,113],[117],[]])
+        self.assertEqual(frames[1]["latest"][0],dict(at=t,total=117,fresh=87,cached=20,output=10))
+        self.assertTrue(all(f["refreshSeconds"]==5 for f in frames))
+        for private in ("private-model","sensitive-","Projects","abc","SECRET_BODY"):
+            self.assertNotIn(private,str(frames))
+
+    def test_orb_midnight_and_multi_day_gap(self):
+        # Calendar totals roll at midnight. The recent list may span two days.
+        midnight=NOW.replace(hour=0,minute=0,second=0,microsecond=0)
+        t=int(midnight.timestamp()*1000)
+        self.f.write_bytes(self.meta+self.ctx+record("late",usage(123),None,-43201))
+        self.scan()
+        service=SimpleNamespace(index=self.index,prefs=dict(refresh=30,unit="compact"),sync_queued=False,timer_state=lambda:((),False))
+        host=OrbHost(service,self.fail,headless=True)
+        child=host.child=MagicMock()
+        def commands():
+            yield b"init"
+            yield b"tick"
+            with self.f.open("ab",buffering=0) as writer:
+                writer.write(record("morning",usage(456),None,-43198))
+                self.scan()
+                yield b"tick"
+                yield b"tick"
+        child.stdout.__iter__.side_effect=commands
+        with patch("orb.now_ms",side_effect=[t-500,t+1,t+3000,t+7*86400000]):
+            host._serve(child,"a"*32,Event(),{})
+        frames=[json.loads(call.args[0]) for call in child.stdin.write.call_args_list]
+        self.assertEqual([f["today"] for f in frames],[123,0,456,0])
+        self.assertEqual([[r["total"] for r in f["latest"]] for f in frames],[[123],[123],[456,123],[]])
+        self.assertEqual([sum(f["windows"][0]["bars"]) for f in frames],[123,123,579,0])
 
     def test_orb_budget_changes_without_reindex(self):
         self.f.write_bytes(self.meta+self.ctx+record("first",usage(100,20),usage(100,20)))

@@ -10,6 +10,7 @@ import json
 import os
 import re
 import secrets
+import select
 import socket
 import subprocess
 import threading
@@ -70,7 +71,9 @@ class Dashboard(ThreadingHTTPServer):
         self.restart_error = ""
         self.writes = threading.RLock()
         self.lock = threading.Lock()
-        self.last_client = self.last_sync = time.monotonic()
+        self.last_client = self.last_sync = self.last_loop = time.monotonic()
+        # Leave connections available for ordinary requests even with multiple tabs.
+        self.panel_slots = threading.BoundedSemaphore(3)
         self.idle = idle
         self.cached = (None,None)
         if listener is None:
@@ -129,7 +132,10 @@ class Dashboard(ThreadingHTTPServer):
         now = time.monotonic()
         if self.stopping:
             return
-        if self.orb.active():
+        # A pause of the service loop (for example suspend) isn't proof that
+        # the last client closed. Allow a normal idle interval after resume.
+        gap, self.last_loop = now-self.last_loop, now
+        if self.orb.active() or (self.idle and gap>self.idle/2):
             self.last_client = now
         if self.restarting.is_set() or (self.idle and now-self.last_client > self.idle):
             self.stopping = True
@@ -194,6 +200,35 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.route(False)
 
+    def watch_panel(self):
+        """Keep a live page attached while its JavaScript timers are suspended."""
+        s = self.server
+        if not s.panel_slots.acquire(False):
+            return self.send(b"",204)
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type","application/octet-stream")
+            self.send_header("Cache-Control","no-store")
+            self.send_header("Cross-Origin-Resource-Policy","same-origin")
+            self.send_header("X-Content-Type-Options","nosniff")
+            self.send_header("Connection","close")
+            self.end_headers()
+            self.close_connection = True
+            # The authenticated stream carries no usage or instance data. EOF
+            # on this one-way connection means navigation, exit or abort.
+            interval = min(10,s.idle/3) if s.idle else 10
+            while not s.stopping and not s.restarting.is_set():
+                self.wfile.write(b"\n")
+                s.last_client = time.monotonic()
+                # Wake immediately on handoff, letting the HTTP handler send
+                # a clean EOF before the outgoing worker process disappears.
+                if s.restarting.wait(interval) or select.select([self.connection],[],[],0)[0]:
+                    break
+        except OSError:
+            pass
+        finally:
+            s.panel_slots.release()
+
     def route(self, post):
         s = self.server
         try:
@@ -250,6 +285,8 @@ class Handler(BaseHTTPRequestHandler):
                     except ValueError as exc:
                         return self.send({"error":str(exc)},409)
                     return self.send(result)
+            elif url.path == "/api/panel":
+                return self.watch_panel()
             elif url.path == "/api/status":
                 return self.send(dict(**s.index.status, prefs=s.prefs,timers=s.timers.entries,orb=s.orb.status(),
                                       instance=s.instance,restarting=s.restarting.is_set(),restartError=s.restart_error,

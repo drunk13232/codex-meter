@@ -1,6 +1,7 @@
 """A private, aggregate-only pipe between the local index and the Windows orb."""
 from array import array
 from bisect import bisect_left
+from collections import deque
 from contextlib import closing
 from datetime import date
 from pathlib import Path
@@ -26,17 +27,24 @@ class RecentUsage:
         self.timer = timer
         self.times = array("q")
         self.sums = array("q", [0])
+        self.responses = deque(maxlen=5)
 
     def load(self, db):
         # Skip inactive sessions just as the live page does. Keep future rows
         # out of the totals until the local clock actually reaches them.
         start = self.since - self.LOOKBACK
-        for ms, total in db.execute("""
-                SELECT ms,total FROM events
+        for ms, total, inp, cache, out in db.execute("""
+                SELECT ms,total,inp,cache,out FROM events
                 WHERE fid IN (SELECT fid FROM hours WHERE last>=?1)
-                  AND ms>=?1 ORDER BY ms""", (start,)):
+                  AND ms>=?1 ORDER BY ms,fid,seq""", (start,)):
             self.times.append(ms)
             self.sums.append(self.sums[-1] + total)
+            if self.since-3600000 <= ms < self.since:
+                self.responses.appendleft(dict(at=ms,total=total,fresh=max(0,inp-cache),cached=cache,output=out))
+
+    def latest(self, now):
+        # Neither session identifiers nor model, path or chat text cross the pipe.
+        return [r for r in self.responses if now-3600000 <= r["at"] < now]
 
     def windows(self, now):
         # Half-open ranges match the live page. A response exactly at a cut
@@ -51,10 +59,10 @@ class RecentUsage:
                                bars=[b - a for a, b in zip(cuts, cuts[1:])]))
         return result
 
-    def timer_changed(self, now):
-        # A timestamp exactly at the last exclusive cut was not counted yet.
-        return (self.timer and not self.timer[1] and
-                bisect_left(self.times, now) != bisect_left(self.times, self.since))
+    def needs_reload(self, now):
+        # A future timestamp or one exactly at the last exclusive cut may
+        # now be eligible for both the latest responses and a live timer.
+        return now < self.since or bisect_left(self.times, now) != bisect_left(self.times, self.since)
 
 
 def measured_usage(db, timer, now, records, sessions, pending):
@@ -193,7 +201,7 @@ class OrbHost:
                     now = now_ms()
                     revision = (st["version"], date.fromtimestamp(now / 1000), timer)
                     failed = bool(st["failed"] or st["error"])
-                    if key != revision or recent is None or now < recent.since or recent.timer_changed(now):
+                    if key != revision or recent is None or recent.needs_reload(now):
                         try:
                             window = RecentUsage(now,timer)
                             data = snapshot(s.index, revision[1], window)
@@ -205,6 +213,7 @@ class OrbHost:
                                 data = {}
                     queued = s.sync_queued
                     payload = dict(data, updated=st["updated"], busy=st["busy"] or queued, queued=queued,
+                                   refreshSeconds=s.prefs["refresh"], latest=recent.latest(now) if recent else None,
                                    budget=s.prefs.get("budget", 0),
                                    windows=recent.windows(now) if recent else None,
                                    meterStart=timer[0] if timer else 0, meterEnd=timer[1] if timer else 0,
