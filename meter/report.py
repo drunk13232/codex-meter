@@ -162,18 +162,39 @@ def overview(index, private=False):
                 home="本机 Codex" if private else str(index.root), zone=time.strftime("%Z"))
 
 
-def detail(index, fid, start, end, model, page, all_rows=False):
-    start_ms = int(datetime.strptime(start, "%Y-%m-%d").timestamp()*1000)
-    end_ms = int(datetime.strptime(end, "%Y-%m-%d").timestamp()*1000)
+EVENTS_ORDER = {
+    "latest": "ms DESC, seq DESC", "oldest": "ms, seq",
+    "total": "total DESC, ms DESC, seq DESC",
+    "net": "(max(inp-cache,0)+out) DESC, ms DESC, seq DESC",
+    "fresh": "(max(inp-cache,0)) DESC, ms DESC, seq DESC",
+    "output": "out DESC, ms DESC, seq DESC", "reason": "reason DESC, ms DESC, seq DESC",
+    "cache": "cache DESC, ms DESC, seq DESC", "input": "inp DESC, ms DESC, seq DESC",
+}
+
+
+def detail(index, fid, start, end, model, page, all_rows=False, hour=None, order=None):
+    start_day = datetime.strptime(start, "%Y-%m-%d")
+    end_day = datetime.strptime(end, "%Y-%m-%d")
+    if end_day <= start_day or hour is not None and (
+            not 0 <= hour < 24 or (end_day-start_day).days != 1):
+        raise ValueError("Invalid detail interval")
+    start_ms, end_ms = (int(d.timestamp()*1000) for d in (start_day, end_day))
     cond = "fid=? AND ms>=? AND ms<?"
     args = [fid,start_ms,end_ms]
     if model:
         cond += " AND model=?"
         args.append(model)
+    if hour is not None:
+        # Match parse.hours even in a repeated local hour at the end of DST.
+        cond += " AND local_hour(ms)=?"
+        args.append(hour)
+    sort = EVENTS_ORDER[order or ("oldest" if all_rows else "latest")]
     with closing(connect(index.db)) as c:
+        if hour is not None:
+            c.create_function("local_hour", 1, lambda ms: datetime.fromtimestamp(ms/1000).hour)
         c.execute("BEGIN")
-        count = c.execute("SELECT count(*) FROM events WHERE "+cond,args).fetchone()[0]
-        order = " ORDER BY seq" if all_rows else " ORDER BY seq DESC LIMIT 50 OFFSET ?"
+        count, tokens = c.execute("SELECT count(*), coalesce(sum(total),0) FROM events WHERE "+cond,args).fetchone()
+        suffix = " ORDER BY " + sort + ("" if all_rows else " LIMIT 50 OFFSET ?")
         rows = c.execute("SELECT seq,ms,model,inp,cache,out,reason,total,written,win FROM events WHERE "+
-                         cond+order,args if all_rows else [*args,page*50])
-        return dict(total=count, events=[list(r) for r in rows])
+                         cond+suffix,args if all_rows else [*args,page*50])
+        return dict(total=count, tokens=tokens, events=[list(r) for r in rows])

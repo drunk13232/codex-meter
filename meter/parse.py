@@ -254,8 +254,17 @@ def scan_file(item, cancel=None):
     with path.open("rb") as raw:
         if cached and not packed and cached["size"] < size:
             old = json.loads(cached["state"])
-            if old["offset"] and old.get("complete") and marker(raw, old["offset"]) == old.get("mark"):
-                append, state = True, old
+            if old["offset"] and marker(raw, old["offset"]) == old.get("mark"):
+                if old.get("complete"):
+                    append, state = True, old
+                elif old.pop("accepted_tail",False):
+                    # A complete JSON object was counted before its line ending
+                    # arrived. Consume the separator once, without a new ordinal.
+                    raw.seek(old["offset"])
+                    sep = raw.read(min(size-old["offset"],2))
+                    if sep.startswith((b"\n",b"\r\n")):
+                        old["offset"] += 1 if sep[0] == 10 else 2
+                        append, state = True, old
         raw.seek(state["offset"])
         stream = zstd.ZstdFile(raw, "rb") if packed else raw
         start = state["offset"]
@@ -263,22 +272,33 @@ def scan_file(item, cancel=None):
         try:
             for line, used, complete in chunks(stream, None if packed else size-start):
                 ordinal = state["lines"]
-                state["lines"] += 1
-                state["offset"] = used + start
-                state["complete"] = complete
                 if cancel is not None and ordinal % 2048 == 0 and cancel.is_set():
                     raise InterruptedError()
-                if not (ordinal == 0 or line.find(b'"token_count"',0,300) >= 0 or
+                relevant = (ordinal == 0 or line.find(b'"token_count"',0,300) >= 0 or
                         line.find(b'"turn_context"',0,160) >= 0 or
                         line.find(b'"session_meta"',0,160) >= 0 or
                         line.find(b'"token_usage_record"',0,160) >= 0 or
                         (line.startswith(b'{"ordinal"') and
-                         any(k in line[-256:] for k in (b'"token_count"',b'"turn_context"',b'"session_meta"',b'"token_usage_record"')))):
+                         any(k in line[-256:] for k in (b'"token_count"',b'"turn_context"',b'"session_meta"',b'"token_usage_record"'))))
+                if not complete and not packed:
+                    # An active writer may be midway through a line. Keep the
+                    # checkpoint *before* the incomplete tail, never its bytes.
+                    if not relevant or len(line) > MAX_ROW:
+                        break
+                    try:
+                        tail = json.loads(line)
+                    except (ValueError, RecursionError):
+                        break
+                    state["accepted_tail"] = True
+                state["lines"] += 1
+                state["offset"] = used + start
+                state["complete"] = complete
+                if not relevant:
                     continue
                 try:
                     if len(line) > MAX_ROW:
                         raise ValueError("long record")
-                    consume(json.loads(line), state, entries, ordinal)
+                    consume(tail if not complete and not packed else json.loads(line), state, entries, ordinal)
                 except (ValueError, KeyError, TypeError, AttributeError, OverflowError, OSError, RecursionError):
                     state["bad"] += 1
         finally:

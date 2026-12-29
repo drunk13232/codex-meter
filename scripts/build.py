@@ -61,7 +61,7 @@ def build():
         z.writestr("python314._pth","python314.zip\n.\nmeter\n")
         # Explicit allowlist: no cached data, tests, source logs or local settings.
         for name in ("indexer.py","parse.py","report.py","server.py","web/index.html","web/app.js",
-                     "web/stats.js","web/style.css","web/mark.svg"):
+                     "web/stats.js","web/trace.js","web/style.css","web/mark.svg"):
             z.write(ROOT/"meter"/name,"meter/"+name)
     version=sha256(payload.read_bytes()).hexdigest()[:12]
     source=BUILD/"Launcher.cs"

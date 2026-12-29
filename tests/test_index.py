@@ -11,7 +11,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"meter"))
 from indexer import Index, connect
 from report import overview, detail, store_prefs, load_prefs
-from parse import BLOCK
+from parse import BLOCK, scan_file
 
 NOW = datetime.now().astimezone().replace(hour=12, minute=0, second=0, microsecond=0)
 
@@ -94,6 +94,39 @@ class TestIndex(unittest.TestCase):
         self.assertEqual(self.scan(True),(5,130))
         self.assertEqual(self.data["metrics"]["resets"],1)
         self.assertEqual(self.data["metrics"]["bad"],0)
+    def test_partial_append_resumes_at_prior_record(self):
+        prefix=self.meta+record("first",usage(10),usage(10))
+        second=record("more",usage(45),usage(55),3)
+        for split in (10,126,len(second)-3,len(second)-1):
+            for sep in (b"\n",b"\r\n"):
+                with self.subTest(split=split,sep=sep):
+                    self.f.write_bytes(prefix+second[:split])
+                    size=self.f.stat().st_size
+                    state,events,_=scan_file((self.f,size,0,None))
+                    self.assertEqual(state["offset"],size if split==len(second)-1 else len(prefix))
+                    self.assertEqual(state["bad"],0)
+                    prior={"size":size,"state":json.dumps(state)}
+                    self.assertNotIn("SECRET_BODY",prior["state"])
+                    with self.f.open("ab") as out:
+                        out.write(second[split:-1]+sep+record("last",usage(12),usage(67),4))
+                    item=(self.f,self.f.stat().st_size,1)
+                    continued,diff,append=scan_file((*item,prior))
+                    clean,full,_=scan_file((*item,None))
+                    self.assertTrue(append)
+                    self.assertEqual(events+diff,full)
+                    self.assertEqual(continued,clean)
+                    self.assertEqual(sum(r[7] for r in full),67)
+
+    def test_initial_read_failure_then_growing_log(self):
+        from unittest.mock import patch
+        self.f.write_bytes(self.meta+self.ctx)
+        with patch("indexer.scan_file",side_effect=PermissionError):
+            self.assertEqual(self.scan(),(0,0))
+            self.assertEqual(self.index.status["failed"],1)
+        with self.f.open('ab') as f:
+            f.write(checkpoint(usage(44)))
+        self.assertEqual(self.scan(),(1,44))
+        self.assertEqual(self.index.status["failed"],0)
     def test_archive_duplicate_multiframe_and_error(self):
         archived=self.home/"archived_sessions"
         archived.mkdir()
@@ -125,6 +158,38 @@ class TestIndex(unittest.TestCase):
         res=detail(self.index,fid,NOW.date().isoformat(),(NOW+timedelta(days=1)).date().isoformat(),"another",0)
         self.assertEqual(res["total"],1)
         self.assertEqual(res["events"][0][7],90)
+    def test_hourly_detail_sort_page_and_export(self):
+        # Include midnight, distinct models, a tie, a page boundary and times
+        # either side of the local interval. No assumption about UTC offset.
+        start = NOW.date().isoformat()
+        end = (NOW+timedelta(days=1)).date().isoformat()
+        self.f.write_bytes(self.meta+self.ctx+b''.join(
+            record(str(i),usage(1000+i,900+2*i,i,i//2),None,-43200+i,model="A") for i in range(53))
+            +record("foreign",usage(9999),None,-43200,model="B")
+            +record("prev",usage(9999),None,-43201,model="A")
+            +record("after",usage(9999),None,-39600,model="A"))
+        self.assertEqual(self.scan()[0],56)
+        fid=next(iter(self.data["sessions"]))
+        def read(order, page=0, all_rows=False, hour=0):
+            return detail(self.index,fid,start,end,"A",page,all_rows,hour,order)
+        first=read("total")
+        last=read("total",1)
+        self.assertEqual((first['total'],len(first['events']),len(last['events'])),(53,50,3))
+        self.assertEqual(first["events"][0][7],1104)
+        rows=read("total",all_rows=True)["events"]
+        self.assertEqual(first['tokens'],sum(r[7] for r in rows))
+        self.assertEqual(first["events"]+last["events"],rows)
+        self.assertEqual(read("oldest")["events"][0][7],1000)
+        self.assertEqual(read("net")["events"][0][7],1104)
+        self.assertEqual(read("fresh")["events"][0][7],1000)
+        self.assertEqual(read("latest",hour=1)["total"],1)
+        self.assertEqual(read("latest",hour=2)["tokens"],0)
+        self.assertEqual(read("latest",hour=None)["total"],54)
+        for bad in (-1,24):
+            with self.assertRaises(ValueError): read("latest",hour=bad)
+        with self.assertRaises(KeyError): read("unknown")
+        with self.assertRaises(ValueError): detail(self.index,fid,end,start,"",0)
+
     def test_blocks_empty_log_and_private(self):
         self.assertEqual(self.scan(),(0,0))
         self.f.write_bytes(self.meta+line("response_item",dict(text="x"*(BLOCK*10)))+self.ctx+

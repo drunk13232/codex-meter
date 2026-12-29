@@ -19,6 +19,7 @@ dist/
 *.exe
 tests/output/
 *.csv
+codex-*.json
 node_modules/
 __pycache__/
 *.py[cod]

@@ -163,7 +163,10 @@ class Index:
     def _sync(self, c, full):
         started = monotonic()
         found, duplicates, failures = discover(self.root)
-        existing = {r["name"]:r for r in c.execute("SELECT * FROM files")}
+        # Avoid copying the serialized parser state of every unchanged file on
+        # each poll. Only a growing plain log needs its continuation checkpoint.
+        existing = {r["name"]:r for r in c.execute(
+            "SELECT fid,name,path,size,mtime,count,error FROM files")}
         if failures:
             self.status["error"] = "部分目录无法读取，已保留上次索引。"
         if not found and not (self.root / "sessions").is_dir():
@@ -198,7 +201,10 @@ class Index:
                 key = next(ordered, None)
                 if key is not None:
                     f, size, stamp, old = todo[key]
-                    prior = None if full or (old and old["path"] != str(f)) else old
+                    prior = None
+                    if (old and not full and f.suffix == ".jsonl" and old["path"] == str(f)
+                            and old["size"] is not None and size > old["size"]):
+                        prior = c.execute("SELECT size,state FROM files WHERE fid=?", (old["fid"],)).fetchone()
                     pending[pool.submit(scan_file, (f,size,stamp,prior),self.cancel)] = key
             for _ in range(6):
                 submit()

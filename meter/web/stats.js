@@ -50,6 +50,16 @@ export function period(f,first,today=iso()){
   }
   return {from,to,length:days(from,to)}
 }
+// The chart groups weeks starting at the first selected day. Calendar month
+// keys can begin outside the selection, so clamp both ends to the plot.
+export function chartPeriod(key,step,{from,to}){
+  const start=step==='month'?key+'-01':key.slice(0,10)
+  const end=step==='month'?shift(shift(start,32).slice(0,7)+'-01',-1):
+            step==='week'?shift(start,6):start
+  return {range:'custom',from:start<from?from:start,to:end>to?to:end,
+          hour:step==='hour'?Number(key.slice(11,13)):null}
+}
+export const groupFields={chats:'chat',projects:'pi',models:'mi',sessions:'fid',roles:'kind'}
 export function blank(key){
   return {key,total:0,input:0,fresh:0,cache:0,writes:0,output:0,reason:0,net:0,hit:0,count:0,peak:0,
           cost:0,priced:0,active:0,avg:0,start:Infinity,end:0,ids:new Set(),models:new Set()}
@@ -83,7 +93,9 @@ function group(map,key,r,rate){
 }
 export function analyze(data,filters,prefs,today=iso()){
   const {from,to,length}=period(filters,data.first,today)
-  const prior=shift(from,-length)
+  const hour=Number.isInteger(filters.hour)?filters.hour:null
+  const prior=filters.compareFrom||shift(from,-length)
+  const priorEnd=shift(prior,length-1)
   const total=blank(),prev=blank(),month=blank()
   const byProject=new Map(),byModel=new Map(),bySession=new Map(),byDay=new Map(),byChat=new Map()
   const rows=[],calendar=new Map(),lastRows=[],roles=[blank(0),blank(1),blank(2)]
@@ -92,16 +104,16 @@ export function analyze(data,filters,prefs,today=iso()){
   for(const r of data.rows){
     const rate=rates[r.mi]
     if(r.day>=monthStart && r.day<=today)credit(month,r,rate)
-    if(filters.project&&data.projects[r.pi].name!==filters.project ||
+    if(hour!==null&&r.hour!==hour||
+       filters.project&&data.projects[r.pi].name!==filters.project ||
        filters.model&&data.models[r.mi]!==filters.model ||
        filters.kind!=='' && r.kind!==Number(filters.kind) ||
        filters.archive!=='' && r.archived!==Boolean(+filters.archive))continue
-    if(r.day<prior||r.day>to)continue
-    if(r.day<from){
+    if(r.day>=prior&&r.day<=priorEnd){
       credit(prev,r,rate)
       lastRows.push(r)
-      continue
     }
+    if(r.day<from||r.day>to)continue
     rows.push(r)
     credit(total,r,rate)
     credit(roles[r.kind],r,rate)
@@ -124,8 +136,56 @@ export function analyze(data,filters,prefs,today=iso()){
     }
   }
   const sorted=map=>[...map.values()].sort((a,b)=>b.total-a.total)
-  return {from,to,length,prior,total,prev,month,rows,lastRows,calendar,byDay,bySession,byChat,roles,
+  return {from,to,length,hour,model:filters.model||'',prior,priorEnd,total,prev,month,rows,lastRows,calendar,byDay,bySession,byChat,roles,
           projects:sorted(byProject),models:sorted(byModel),sessions:sorted(bySession),chats:sorted(byChat)}
+}
+// Reconcile the list summary with its search results. Re-aggregate matching
+// source rows so distinct sessions, models and weighted hit rates stay exact.
+export function summarize(rows,type,groups,models=[],rates={}){
+  const ids=new Set(groups.map(g=>g.key)),field=groupFields[type]
+  const total=blank(),roles=[blank(0),blank(1),blank(2)]
+  let peak=null
+  for(const r of rows){
+    if(!ids.has(r[field]))continue
+    const model=models[r.mi],rate=Object.hasOwn(rates,model)?rates[model]:null
+    credit(total,r,rate)
+    credit(roles[r.kind],r,rate)
+    if(!peak||r.peak>peak.peak)peak=r
+  }
+  return {total,roles,peak}
+}
+// Align the union of both periods by stable numeric keys from one snapshot.
+// A missing baseline is distinct from a measured value of zero.
+export function changes(a,type,field,comparable){
+  const dim=groupFields[type]
+  const items=new Map()
+  function collect(rows,side){
+    for(const r of rows){
+      const key=r[dim]
+      if(!items.has(key))items.set(key,{key,current:0,previous:comparable?0:null,nowCount:0,oldCount:0,
+        projects:new Set(),ids:new Set(),
+        currentInput:0,previousInput:0})
+      const item=items.get(key)
+      if(field==='active')item[side]=(item[side+'Ids']??=new Set()).add(r.fid).size
+      else if(field==='hit'){
+        item[side]+=r.cache
+        item[side+'Input']+=r.input
+      }else item[side]+=r[field]
+      item[side==='current'?'nowCount':'oldCount']+=r.count
+      item.projects.add(r.pi)
+      item.ids.add(r.fid)
+    }
+  }
+  collect(a.rows,'current')
+  if(comparable)collect(a.lastRows,'previous')
+  return [...items.values()].map(item=>{
+    if(field==='hit'){
+      item.current=item.currentInput?100*item.current/item.currentInput:null
+      item.previous=item.previousInput?100*item.previous/item.previousInput:null
+    }
+    item.delta=item.current!==null&&item.previous!==null?item.current-item.previous:null
+    return item
+  })
 }
 export function buckets(a,step,previous=false){
   const cache=a.buckets??=new Map(),cacheKey=step+previous

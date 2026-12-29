@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import {decode,analyze,buckets,period,shift,csv} from '../meter/web/stats.js'
+import {decode,analyze,buckets,period,shift,csv,chartPeriod,summarize} from '../meter/web/stats.js'
+import {traceReport,traceExport,spanLabel} from '../meter/web/trace.js'
 const d=decode({projects:['P','Q'],models:['A','B'],sessions:{1:['main','One',0,0,false],2:['child','Two',1,1,true]},
  rows:[[1,2024030111,0,100,60,30,10,130,0,1,130,1,1],
        [1,2024022910,0,200,40,10,4,210,0,2,120,2,2],
@@ -50,3 +51,49 @@ assert.equal(analyze(grouped,{...f,kind:'2',archive:'0'},p,'2024-03-01').total.t
 assert.equal(buckets(old,'day'),buckets(old,'day'))
 assert.equal(buckets(old,'week',true)[0].total,60)
 console.log('PASS · role amounts, conversation aggregation, yesterday, cache reuse, filters')
+
+const span={from:'2024-02-20',to:'2024-03-03'}
+assert.deepEqual(chartPeriod('2024-02','month',span),{range:'custom',from:span.from,to:'2024-02-29',hour:null})
+assert.equal(chartPeriod('2024-03','month',span).to,span.to)
+assert.equal(chartPeriod('2024-02-27','week',span).to,span.to)
+assert.equal(chartPeriod('2024-02-29 00:00','hour',span).hour,0)
+assert.equal(spanLabel('2024-02-29','2024-02-29',0),'2024-02-29 00:00 – 00:59')
+const stamp={...f,range:'custom',from:'2024-03-01',to:'2024-03-01',hour:11}
+const point=analyze(d,stamp,p,'2024-03-01')
+assert.equal(point.total.total,130)
+assert.equal(point.prev.total,510)
+assert.equal(point.prior,'2024-02-29')
+assert.equal(point.priorEnd,point.prior)
+const report=(type,field='total',query='',view=point)=>traceReport(view,d,{type,field,query,sort:'impact',kinds:['main','agent','review']})
+for(const type of ['chats','roles','models','projects']){
+  for(const field of ['net','total','fresh','cache','output','input','reason','count']){
+    const {rows}=report(type,field)
+    assert.equal(rows.reduce((n,g)=>n+g.current,0),point.total[field])
+    assert.equal(rows.reduce((n,g)=>n+g.previous,0),point.prev[field])
+    assert.equal(rows.reduce((n,g)=>n+g.delta,0),point.total[field]-point.prev[field])
+  }
+}
+assert.deepEqual(report('projects').rows.map(r=>r.delta),[-510,130])
+assert.equal(report('chats','total','MAIN').rows.length,1)
+assert.equal(report('models','hit').rows[0].delta,null)
+assert.deepEqual(report('projects','active').rows.map(g=>[g.key,g.current,g.previous,g.delta]),
+  [[0,1,0,1],[1,0,1,-1]])
+const custom=analyze(d,{...stamp,hour:null,compareFrom:'2024-02-20'},p,'2024-03-01')
+assert.equal(custom.prev.total,120)
+const noHistory=analyze(d,{...stamp,compareFrom:'2024-01-20'},p,'2024-03-01')
+assert.equal(report('projects','total','',noHistory).comparable,false)
+assert.equal(report('projects','total','',noHistory).rows[0].delta,null)
+const onlyOld=analyze(d,{...stamp,hour:10},p,'2024-03-01')
+assert.equal(report('projects','total','',onlyOld).rows[0].delta,-210)
+const exported=traceExport(report('projects'),{total:'总 Token'})
+assert.equal(exported.length,3)
+assert.equal(exported[1][exported[0].indexOf('增减')],-510)
+const subset=summarize(old.rows,'chats',[old.chats[0]],grouped.models,p.rates)
+assert.equal(subset.total.total,730)
+assert.deepEqual(subset.roles.map(r=>r.total),[120,90,520])
+assert.equal(subset.total.hit,100*(50+30+480)/650)
+const hits=traceReport(old,grouped,{type:'chats',field:'hit',sort:'volume',query:'',kinds:[]})
+const main=hits.rows.find(r=>r.id==='id')
+assert.equal(main.current,subset.total.hit)
+assert.equal(main.previous,90)
+console.log('PASS · clipped periods, zero baseline, missing history, union, totals, weighted rates and search')

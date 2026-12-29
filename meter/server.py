@@ -20,7 +20,7 @@ from urllib.parse import urlsplit, parse_qs
 from indexer import home, data_dir, Index, database
 from report import overview, detail, load_prefs, store_prefs
 
-ASSETS = {"/":"index.html", "/app.js":"app.js", "/stats.js":"stats.js",
+ASSETS = {"/":"index.html", "/app.js":"app.js", "/stats.js":"stats.js", "/trace.js":"trace.js",
           "/style.css":"style.css", "/mark.svg":"mark.svg"}
 TYPES = {".html":"text/html; charset=utf-8", ".js":"text/javascript; charset=utf-8",
          ".css":"text/css; charset=utf-8", ".svg":"image/svg+xml"}
@@ -152,8 +152,10 @@ class Handler(BaseHTTPRequestHandler):
             elif url.path == "/api/events":
                 q = parse_qs(url.query, max_num_fields=10)
                 page = min(1000000,max(0,int(q.get("page",["0"])[0])))
+                hour = int(q["hour"][0]) if "hour" in q else None
                 return self.send(detail(s.index, int(q["id"][0]), q["from"][0],
-                                        q["until"][0],q.get("model",[""])[0],page,q.get("all")==["1"]))
+                                        q["until"][0],q.get("model",[""])[0],page,q.get("all")==["1"],
+                                        hour,q.get("order",[None])[0]))
             self.send({},404)
         except (ConnectionError, TimeoutError):
             pass
