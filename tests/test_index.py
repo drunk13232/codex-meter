@@ -18,6 +18,7 @@ from parse import BLOCK, scan_file
 from activity import Measurements, activity
 from ranking import Ranking, PAGE
 from orb import snapshot, OrbHost, RecentUsage
+from server import Dashboard
 
 NOW = datetime.now().astimezone().replace(hour=12, minute=0, second=0, microsecond=0)
 
@@ -43,6 +44,43 @@ def record(response,amount,counter,sec=1,model="test-model"):
 
 
 class TestIndex(unittest.TestCase):
+    def test_orb_timer_commands_and_stale_stop(self):
+        start=int(NOW.timestamp()*1000)
+        self.f.write_bytes(self.meta+self.ctx+b"".join(
+            record(str(i),usage(10),usage(10*(i+1)),sec)
+            for i,sec in enumerate((-1,0,1,2))))
+        self.scan()
+        with Dashboard(self.home,self.index.db.parent,headless=True) as service:
+            self.assertEqual(service.index.db,self.index.db)
+            service.sync=MagicMock()
+            service.prefs["refresh"]=0
+            child=service.orb.child=MagicMock()
+            child.poll.return_value=0
+            child.stdout.__iter__.return_value=[
+                b"init",b"timer:start:0",b"timer:start:0",b"timer:stop:1",
+                ("timer:stop:"+str(start)).encode(),b"timer:stop:1"]
+            with patch("server.now_ms",side_effect=[start,start+1,start+2,start+2000,start+3000]), \
+                 patch("orb.now_ms",return_value=start+3000):
+                service.orb._serve(child,"a"*32,Event(),{})
+            frames=[json.loads(call.args[0]) for call in child.stdin.write.call_args_list]
+            self.assertEqual([r.get("meterReply") for r in frames],[None,"ok","changed","changed","ok","changed"])
+            self.assertEqual([r.get("meterTotal") for r in frames],[None,30,30,30,20,20])
+            self.assertEqual(Measurements(self.index.db).entries,[[start,start+2000]])
+            service.sync.assert_called_once_with()
+
+    def test_orb_timer_failure_does_not_close_pipe(self):
+        with Dashboard(self.home,self.index.db.parent,headless=True) as service:
+            child=service.orb.child=MagicMock()
+            child.poll.return_value=0
+            child.stdout.__iter__.return_value=[b"init",b"timer:start:0",b"refresh"]
+            with patch("activity._save",side_effect=PermissionError("private directory")):
+                service.orb._serve(child,"b"*32,Event(),{})
+            frames=[json.loads(call.args[0]) for call in child.stdin.write.call_args_list]
+            self.assertEqual(frames[1]["meterReply"],"write")
+            self.assertNotIn("private directory",str(frames))
+            self.assertTrue(frames[2]["busy"])
+            self.assertFalse(service.timers.entries)
+
     def test_orb_rolling_exact_edges_and_midnight(self):
         end = NOW.replace(hour=0, minute=2)
         ms = int(end.timestamp()*1000)
@@ -69,7 +107,7 @@ class TestIndex(unittest.TestCase):
     def test_orb_expiry_while_idle_and_clock_rollback(self):
         self.f.write_bytes(self.meta+self.ctx+record("first",usage(100),usage(100),sec=0))
         self.scan()
-        service=SimpleNamespace(index=self.index,prefs=dict(refresh=0,unit="compact"),sync_queued=False)
+        service=SimpleNamespace(index=self.index,prefs=dict(refresh=0,unit="compact"),sync_queued=False,timer_state=lambda:((),False))
         host=OrbHost(service,self.fail,headless=True)
         child=host.child=MagicMock()
         child.stdout.__iter__.return_value=[b"init",b"tick",b"tick",b"tick",b"tick"]
@@ -85,7 +123,7 @@ class TestIndex(unittest.TestCase):
     def test_orb_updates_without_dashboard_clients(self):
         self.f.write_bytes(self.meta+self.ctx+record("first",usage(100,20),usage(100,20)))
         self.scan()
-        service=SimpleNamespace(index=self.index,prefs=dict(refresh=0,unit="compact"),sync_queued=False)
+        service=SimpleNamespace(index=self.index,prefs=dict(refresh=0,unit="compact"),sync_queued=False,timer_state=lambda:((),False))
         host=OrbHost(service,self.fail,headless=True)
         child=host.child=MagicMock()
         def commands():
@@ -499,6 +537,13 @@ class TestIndex(unittest.TestCase):
         ref=groups[root][3]
         self.assertRegex(ref,r"^[0-9a-f]{32}$")
         self.assertEqual(overview(self.index,True)["chats"][root][3],ref)
+        ms=int(NOW.timestamp()*1000)
+        for focus,expected in [(ref,210),("0"*32,None)]:
+            window=RecentUsage(ms+2500,(ms,0,focus))
+            snap=snapshot(self.index,NOW.date(),window)
+            self.assertEqual(snap["meterTotal"],expected)
+            for text in ("root-id","not-in-index","Visible title","branch",ref):
+                self.assertNotIn(text,str(snap))
         (self.home/"session_index.jsonl").write_text('{"id":"root-id","thread_name":"Renamed"}\n')
         self.assertEqual(overview(self.index)["chats"][root][3],ref)
         self.assertEqual(sum(row[7] for row in self.data["rows"]

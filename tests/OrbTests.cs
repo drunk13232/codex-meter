@@ -21,13 +21,45 @@ static class OrbTests {
     }
 
     [STAThread]
-    static int Main() {
-        try { return Verify(); }
+    static int Main(string[] args) {
+        try { return Array.IndexOf(args,"--pipe-test")>=0 ? PipeTest() : Verify(); }
         catch (Exception ex) {
             Console.Error.WriteLine(ex.GetType().Name + " " + ex.Message);
             Console.Error.WriteLine(ex.StackTrace);
             return 1;
         }
+    }
+
+    // Paired with tests/orb_bridge.py. Drive the native card's ordinary command
+    // handler through redirected standard streams, without injecting OS input.
+    static int PipeTest() {
+        var json=new JavaScriptSerializer();
+        Func<Stats> read=delegate { return json.Deserialize<Stats>(Console.ReadLine()); };
+        using (var form=new OrbForm(true,Environment.GetEnvironmentVariable("METER_DATA"))) {
+            Console.WriteLine("init");
+            Stats s=read();
+            form.Apply(s);
+            Check(!s.Running && !s.meterIssue,"initial state");
+            form.Command(CardAction.Hold);
+            Check(!form.Visible && form.Height>form.Width/2,"hidden pinned card");
+            form.Command(CardAction.Meter,s.TimerCommand());
+            form.Command(CardAction.Meter,s.TimerCommand());
+            s=read();
+            Check(s.Running && s.meterReply=="ok" && s.meterTotal==130,"live frame");
+            form.Apply(s);
+            form.Command(CardAction.Refresh);
+            s=read();
+            Check(s.Running && s.busy && s.meterReply==null,"refresh after double submit");
+            form.Apply(s);
+            System.Threading.Thread.Sleep(720);
+            form.Command(CardAction.Meter,s.TimerCommand());
+            s=read();
+            Check(!s.Running && s.meterReply=="ok" && s.meterTotal==130,"completed frame");
+            form.Apply(s);
+            form.Command(CardAction.Hold);
+            form.Close();
+        }
+        return 0;
     }
 
     static int Verify() {
@@ -44,7 +76,7 @@ static class OrbTests {
         Check(Options.Load(file).size==1,"bad size");
         File.WriteAllText(file,"{\"size\":2,\"metric\":1,\"pinned\":false,\"x\":42,\"y\":120}");
         var old=Options.Load(file);
-        Check(!old.Strip && !old.remaining && old.Alpha(false)==255 && old.metric==1 &&
+        Check(!old.Strip && !old.remaining && old.follow && old.Alpha(false)==255 && old.metric==1 &&
               old.size==2 && old.x==42 && !old.pinned,"upgrade 1.7 preferences");
         // Invoke menu commands on a hidden form. No system input or window switching.
         string fixture=Directory.CreateDirectory(Path.Combine(dir,"orb-"+Guid.NewGuid().ToString("N"))).FullName;
@@ -73,6 +105,11 @@ static class OrbTests {
             form.Apply(new Stats {today=123,updated=123456000,trend=new long[12]});
             var area=Screen.FromHandle(form.Handle).WorkingArea;
             Check(form.Width==form.Height && !form.Visible,"native disc");
+            var closed=NativeBounds(form);
+            form.Command(CardAction.Hold);
+            Check(NativeBounds(form).Height>closed.Height && !form.Visible,"pin the native card");
+            form.Command(CardAction.Hold);
+            Check(NativeBounds(form)==closed,"close without moving orb");
             int y=area.Top+area.Height/3;
             for (int i=0;i<100;i++) form.MoveFace(new Point(area.Left+i*2,y),area);
             form.MoveFace(new Point(area.Right-form.Width-4,y),area);
@@ -111,6 +148,13 @@ static class OrbTests {
             var a=Placement.At(p,size,scale,work,false);
             var b=Placement.At(p,size,scale,work,true);
             Check(a.card.IsEmpty && !b.card.IsEmpty,"hover");
+            for (int i=1;i<CardState.Buttons.Length;i++) {
+                var r=CardState.Buttons[i];
+                var center=new Point(b.card.Left+(r.Left+r.Width/2)*b.card.Width/OrbArt.CardW,
+                                     b.card.Top+(r.Top+r.Height/2)*b.card.Height/OrbArt.CardH);
+                Check(CardState.Hit(CardState.Local(b.card,center))==(CardAction)i,"scaled card control");
+            }
+            Check(CardState.Hit(CardState.Local(b.card,b.disc.Location))==CardAction.None,"face is separate");
             b.disc.Offset(b.origin);
             b.card.Offset(b.origin);
             Check(b.disc.Location==a.origin && work.Contains(b.disc) && work.Contains(b.card),"fixed anchor");
@@ -137,7 +181,14 @@ static class OrbTests {
         Check(s.Quota(false,s.shortReset)==null && s.Quota(true,s.weekReset+1)==null,"expired");
         var card=new Rectangle(0,0,OrbArt.CardW*2,OrbArt.CardH*2);
         var disc=new Rectangle(card.Right,card.Height/2-OrbArt.Side,OrbArt.Side*2,OrbArt.Side*2);
-        using (var bitmap=OrbArt.Paint(s,new Options(),disc,card,now,true))
+        for (int i=0;i<12;i++) Check(CardState.Bucket(new Point(34+i*21,100))==i,"hover bar");
+        Check(CardState.Bucket(new Point(277,101))==-1 && CardState.Bucket(new Point(26,90))==-1,"outside chart");
+        Check(!s.Running && s.TimerCommand()=="timer:start:0","start");
+        s.meterStart=(now-838)*1000;
+        s.meterTotal=86174;
+        Check(s.Running && s.Elapsed(now)=="13:58" && s.TimerCommand()=="timer:stop:"+s.meterStart,"live duration");
+        var interactive=new CardState {held=true,bar=5};
+        using (var bitmap=OrbArt.Paint(s,new Options(),disc,card,now,true,interactive))
         using (var preview=new Bitmap(bitmap.Width+64,bitmap.Height+48))
         using (var g=Graphics.FromImage(preview)) {
             // The left edge here abuts the card's antialiased shadow.
@@ -147,6 +198,11 @@ static class OrbTests {
             g.DrawImageUnscaled(bitmap,32,24);
             preview.Save(Path.Combine(dir,"orb.png"),ImageFormat.Png);
         }
+        s.meterEnd=s.meterStart+3661000;
+        Check(!s.Running && s.Elapsed(now)=="1:01:01","frozen duration");
+        s.meterStart=0;
+        s.meterEnd=0;
+        s.meterTotal=null;
         using (var preview=new Bitmap(872,152))
         using (var g=Graphics.FromImage(preview)) {
             g.Clear(Color.FromArgb(239,242,251));

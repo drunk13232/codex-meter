@@ -109,7 +109,8 @@ async function main(){
    assert.equal((await api('status')).orb.active,false)
    await click('aside '+a('settings'));await ready('#unit')
    assert.match(await el('#view').innerText(),/窄条/)
-   assert.match(await el('#view').innerText(),/v1\.8/)
+   assert.match(await el('#view').innerText(),/固定卡片/)
+   assert.match(await el('#view').innerText(),/v1\.9/)
    await showOrb('#view '+a('orb'))
    await click('#view '+a('orb'))
    await ready('.actions .orb:not(.active):not(:disabled)')
@@ -816,6 +817,28 @@ async function main(){
  assert.equal(endedFromChat[0],startedFromChat[0])
  assert(endedFromChat[1]>startedFromChat[0])
  assert.equal(endedFromChat[2],startedFromChat[2])
+ // The orb and other dashboard windows share this timer. A live rolling
+ // view follows a new timer, but reading a saved record stays undisturbed.
+ const remoteTimer=async(action,running)=>{
+    const r=await fetch(base+'api/timer',{method:'POST',headers:{'X-Meter':token,'Content-Type':'application/json'},
+      body:JSON.stringify({action,running})})
+    assert.equal(r.status,200)
+    return (await r.json()).record
+ }
+ const external=await remoteTimer('start',0)
+ await ready(a('meter-stop'))
+ assert.equal(await el('#live-history').inputValue(),String(endedFromChat[0]))
+ await remoteTimer('stop',external[0])
+ await ready(a('meter-start'))
+ await click('.live-ranges '+a('live-range')+'[data-key=m60]')
+ await ready('.live-ranges .on[data-key=m60]')
+ const current=await remoteTimer('start',0)
+ await ready(a('meter-stop'))
+ assert.equal(await el('#live-history').inputValue(),String(current[0]))
+ await remoteTimer('stop',current[0])
+ await ready(a('meter-start'))
+ assert.equal(await el('#live-history').inputValue(),String(current[0]))
+ console.log('Shared timer PASS · external updates, active selection, preserved history')
  assert.deepEqual(errors,[])
  console.log('UI PASS · metrics, theme, filters, dates, navigation, search, sorting, detail, rates, quota, exports, refresh, reload, widths')
  }finally{await browser.close()}

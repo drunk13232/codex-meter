@@ -52,6 +52,7 @@ def main():
 
         try:
             assert not api("data")["rows"]
+            started=api("timer",action="start",running=0)["record"][0]
             orb = api("orb",action="open",marker=secrets.token_hex(16))
             assert orb["active"] and not orb["minimized"]
             print("Hidden orb active with saved recent-hour strip, no dashboard requests for 35 seconds",flush=True)
@@ -64,6 +65,12 @@ def main():
             time.sleep(32)  # The headless server normally stops after 30 seconds.
             assert child.poll() is None and api("status")["orb"]["active"]
             assert sum(r[7] for r in api("data")["rows"])==130
+            assert api("status")["timers"][0]==[started,0]
+            stopped=api("timer",action="stop",running=started)["record"]
+            assert stopped[0]==started and stopped[1]>started
+            time.sleep(2.5)
+            assert api("status")["orb"]["active"]
+            assert api("status")["timers"][0]==stopped
             print("PASS - orb kept service alive and picked up 130 new tokens",flush=True)
         finally:
             if child.poll() is None:

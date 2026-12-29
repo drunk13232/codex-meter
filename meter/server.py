@@ -75,6 +75,23 @@ class Dashboard(ThreadingHTTPServer):
         if self.index.start(full):
             self.last_sync = time.monotonic()
 
+    def timer_state(self):
+        with self.timer_lock:
+            entries = self.timers.entries
+            return (tuple(entries[0]) if entries else ()), bool(self.timers.issue)
+
+    def measure(self, action, running, ref="", start=None, prior=None):
+        """Both interfaces use the same history, stale-write check and final scan."""
+        with self.timer_lock:
+            record = self.timers.change(action, running, now_ms(), ref, start, prior)
+            entries = self.timers.entries
+        if action == "stop":
+            if self.index.status["busy"]:
+                self.sync_queued = True
+            else:
+                self.sync()
+        return dict(record=record, timers=entries)
+
     def service_actions(self):
         now = time.monotonic()
         if self.orb.active():
@@ -172,18 +189,11 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(s.index.status.copy())
                 if url.path == "/api/timer":
                     try:
-                        with s.timer_lock:
-                            record = s.timers.change(body.get("action"),body.get("running"),now_ms(),
-                                                     body.get("ref",""),body.get("start"),body.get("prior"))
+                        result = s.measure(body.get("action"),body.get("running"),body.get("ref",""),
+                                           body.get("start"),body.get("prior"))
                     except ValueError as exc:
                         return self.send({"error":str(exc)},409)
-                    if body.get("action") == "stop":
-                        # Obtain one final snapshot even if automatic scans are disabled.
-                        if s.index.status["busy"]:
-                            s.sync_queued = True
-                        else:
-                            s.sync()
-                    return self.send(dict(record=record,timers=s.timers.entries))
+                    return self.send(result)
             elif url.path == "/api/status":
                 return self.send(dict(**s.index.status, prefs=s.prefs,timers=s.timers.entries,orb=s.orb.status(),
                                       timerIssue=s.timers.issue,queued=s.sync_queued))

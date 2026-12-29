@@ -12,15 +12,16 @@ import threading
 
 from activity import now_ms
 from indexer import connect
-from report import _metadata
+from report import _metadata, conversations
 
 
 class RecentUsage:
     """Twelve rolling five-minute totals, evaluated without polling SQLite."""
     STEP = 5 * 60 * 1000
 
-    def __init__(self, now):
+    def __init__(self, now, timer=()):
         self.since = now
+        self.timer = timer
         self.times = []
         self.sums = [0]
 
@@ -39,12 +40,47 @@ class RecentUsage:
         cuts = [self.sums[bisect_left(self.times, now-i*self.STEP)] for i in range(12,-1,-1)]
         return [b-a for a,b in zip(cuts,cuts[1:])]
 
+    def timer_changed(self, now):
+        # A timestamp exactly at the last exclusive cut was not counted yet.
+        return (self.timer and not self.timer[1] and
+                bisect_left(self.times, now) != bisect_left(self.times, self.since))
+
+
+def measured_usage(db, timer, now, records, sessions, pending):
+    """Calculate the latest measurement within the same snapshot as the orb."""
+    start, end, *selection = timer
+    allowed = None
+    if selection:
+        if pending:
+            return None
+        chats = conversations(records, sessions, {}, True)
+        allowed = {fid for fid, group in sessions.items() if chats[group[-1]][3]==selection[0]}
+        if not allowed:
+            return None  # Never substitute global usage for a missing chat.
+    stop = end or max(start+1, now)
+    total = 0
+    # Entire sessions use their hourly sums. Only split sessions need a
+    # second pass over the individual events at the exact clock boundaries.
+    for fid, lo, hi, amount in db.execute("""
+            SELECT fid,min(first),max(last),sum(total) FROM hours
+            WHERE last>=? AND first<? GROUP BY fid""", (start,stop)):
+        if allowed is not None and fid not in allowed:
+            continue
+        if lo < start or hi >= stop:
+            amount = db.execute("SELECT sum(total) FROM events WHERE fid=? AND ms>=? AND ms<?",
+                                (fid,start,stop)).fetchone()[0]
+        total += amount or 0
+    return total
+
 
 def snapshot(index, today, recent=None):
     """Match the dashboard's local calendar and per-hour uncached input clamp."""
     first = int(today.replace(day=1).strftime("%Y%m%d")) * 100
     start = int(today.strftime("%Y%m%d")) * 100
-    latest = {}
+    latest, records, sessions = {}, {}, {}
+    timer = recent.timer if recent else ()
+    pending = False
+    measured = None
     with closing(connect(index.db)) as db:
         db.execute("BEGIN")
         if recent is not None:
@@ -54,12 +90,23 @@ def snapshot(index, today, recent=None):
                    sum(max(0,inp-cache)+out) FILTER (WHERE hour>=?1),
                    sum(inp) FILTER (WHERE hour>=?1), sum(cache) FILTER (WHERE hour>=?1)
             FROM hours WHERE hour>=?2 AND hour<?3""", (start, first, start+100)).fetchone()
-        for row in db.execute("SELECT state FROM files"):
-            limit = _metadata(row[0]).get("limits", {}).get("codex")
+        for fid, name, raw, count in db.execute("SELECT fid,name,state,count FROM files ORDER BY fid"):
+            state = _metadata(raw)
+            if len(timer)>2:
+                records[fid] = (state.get("sid") or name,state.get("sub"),state.get("links", ("","")))
+                if count:
+                    sessions[fid] = []
+                if state.get("sub") and "links" not in state:
+                    pending = True
+            limit = state.get("limits", {}).get("codex")
             if limit and limit["at"] > latest.get("at", 0):
                 latest = limit
+        if timer:
+            measured = measured_usage(db, timer, recent.since, records, sessions, pending)
     data = dict(today=total or 0, net=net or 0, month=month or 0,
                 hit=round(100*cached/inp, 2) if inp else None, limitAt=latest.get("at", 0))
+    if timer:
+        data["meterTotal"] = measured
     for used, minutes, reset in latest.get("windows", []):
         if minutes in (300, 10080):
             key = "short" if minutes == 300 else "week"
@@ -106,28 +153,43 @@ class OrbHost:
                         continue
                     if event == b"refresh":
                         s.sync_queued = True
-                    if event not in (b"tick", b"refresh", b"init"):
+                    reply = None
+                    command = re.fullmatch(rb"timer:(start|stop):(\d{1,14})", event)
+                    if command:
+                        try:
+                            s.measure(command[1].decode("ascii"), int(command[2]))
+                            reply = "ok"
+                        except ValueError:
+                            reply = "changed"
+                        except OSError:
+                            reply = "write"
+                    elif event not in (b"tick", b"refresh", b"init"):
                         break
+                    timer, timer_issue = s.timer_state()
                     st = s.index.status.copy()
                     now = now_ms()
-                    revision = (st["version"], date.fromtimestamp(now / 1000))
+                    revision = (st["version"], date.fromtimestamp(now / 1000), timer)
                     failed = bool(st["failed"] or st["error"])
-                    if key != revision or recent is None or now < recent.since:
+                    if key != revision or recent is None or now < recent.since or recent.timer_changed(now):
                         try:
-                            window = RecentUsage(now)
+                            window = RecentUsage(now,timer)
                             data = snapshot(s.index, revision[1], window)
                             key, recent = revision, window
                         except (sqlite3.Error, ValueError, OSError):
                             failed = True
                             recent = None
-                            if key and key[1] != revision[1]:
+                            if key and key[1:] != revision[1:]:
                                 data = {}
                     payload = dict(data, updated=st["updated"], busy=st["busy"] or s.sync_queued,
                                    trend=recent.buckets(now) if recent else None,
+                                   meterStart=timer[0] if timer else 0, meterEnd=timer[1] if timer else 0,
+                                   meterFocused=len(timer)>2, meterIssue=timer_issue,
                                    failed=failed, manual=not s.prefs["refresh"], unit=s.prefs["unit"])
                     if event == b"init" and not self.headless:
                         payload["marker"] = marker
-                    if payload == previous:
+                    if reply:
+                        payload["meterReply"] = reply
+                    if not reply and payload == previous:
                         continue
                     child.stdin.write((json.dumps(payload, allow_nan=False)+"\n").encode("ascii"))
                     child.stdin.flush()
