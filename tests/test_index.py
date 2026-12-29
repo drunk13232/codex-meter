@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"meter"))
 from indexer import Index, connect
 from report import overview, detail, store_prefs, load_prefs
 from parse import BLOCK, scan_file
+from activity import Measurements, activity
 
 NOW = datetime.now().astimezone().replace(hour=12, minute=0, second=0, microsecond=0)
 
@@ -57,6 +58,62 @@ class TestIndex(unittest.TestCase):
             values=tuple(c.execute("select count(*),coalesce(sum(total),0) from events").fetchone())
             self.assertEqual(values, (sum(r[9] for r in self.data['rows']),sum(r[7] for r in self.data['rows'])))
         return values
+    def test_live_inclusive_start_exclusive_end(self):
+        self.f.write_bytes(self.meta + self.ctx + b"".join(
+            record(str(i),usage(10,3,2),usage(10*(i+1),3*(i+1),2*(i+1)),sec,model)
+            for i,(sec,model) in enumerate([(0,"x"),(1,"x"),(1.1,"y"),(2,"x"),(3,"z")])))
+        self.assertEqual(self.scan(), (5,60))
+        start = int(NOW.timestamp()*1000)+1000
+        end = start+2000
+        live = activity(self.index,start,end)
+        self.assertEqual(live["step"],1000)
+        rows = live["rows"]
+        self.assertCountEqual([(r[1],r[2]) for r in rows],[(0,"x"),(0,"y"),(1,"x")])
+        self.assertEqual(sum(r[7] for r in rows),36)
+        args=(self.index,rows[0][0],str(NOW.date()),str(NOW.date()+timedelta(days=1)),"",0)
+        events=detail(*args,bounds=(start,end))
+        self.assertEqual((events["total"],events["tokens"]),(3,36))
+        self.assertEqual(detail(*args,bounds=(start,start+1))["total"],1)
+        self.assertEqual(activity(self.index,start+1,start+2)["rows"],[])
+        for length in [1,60001,300000,3600000,86400000*90+1]:
+            step = activity(self.index,start,start+length)["step"]
+            self.assertLessEqual(length,60*step)
+        with self.assertRaises(ValueError):
+            detail(*args,bounds=(start,end+86400000))
+        with self.assertRaises(ValueError):
+            detail(*args,bounds=(start,end),hour=12)
+        with self.assertRaises(ValueError):
+            activity(self.index,end,start)
+    def test_measurement_resume_retention_and_stale_writes(self):
+        db = Path(self.tmp.name)/"demo.db"
+        clock = Measurements(db)
+        now = int(NOW.timestamp()*1000)
+        self.assertEqual(clock.bounds("m300",now),(now-18000000,now))
+        clock.change("start",0,now)
+        clock = Measurements(db)
+        self.assertEqual(clock.running,now)
+        self.assertEqual(clock.bounds(str(now),now+90),(now,now+90))
+        for action,expected,t in [("start",0,now+12),("stop",now-1,now+90),("stop",now,now)]:
+            with self.assertRaises(ValueError):
+                clock.change(action,expected,t)
+        clock.change("stop",now,now+100)
+        self.assertEqual(clock.bounds(str(now),now+200),(now,now+100))
+        with self.assertRaises(ValueError):
+            clock.change("start",0,now+95)
+        for i in range(1,22):
+            at=now+1000*i
+            clock.change("start",0,at)
+            clock.change("stop",at,at+20)
+        self.assertEqual(len(Measurements(db).entries),20)
+        with self.assertRaises(ValueError):
+            clock.bounds(str(now),now+30000)
+        bad = "[[12, 0], [10, 23]]"
+        clock.path.write_text(bad,encoding="utf8")
+        clock = Measurements(db)
+        self.assertTrue(clock.issue)
+        with self.assertRaises(ValueError):
+            clock.change("start",0,now)
+        self.assertEqual(clock.path.read_text(encoding="utf8"),bad)
     def test_direct_compaction_and_paired_events(self):
         self.f.write_bytes(self.meta+self.ctx+record("a",usage(70,20,10,5),usage(70,20,10,5))+
              checkpoint(usage(70,20,10,5),usage(70,20,10,5))+

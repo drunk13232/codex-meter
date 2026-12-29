@@ -8,6 +8,7 @@ logs/
 *.db-*
 *.jsonl
 *.jsonl.zst
+*.timers.json
 *.url
 *.log
 .env

@@ -19,7 +19,7 @@ def preferences(obj):
     result = DEFAULTS.copy()
     if not isinstance(obj, dict):
         raise ValueError("设置格式不正确")
-    for key, allowed in dict(theme=["light","dark","system"], refresh=[0,15,30,60,300],
+    for key, allowed in dict(theme=["light","dark","system"], refresh=[0,5,15,30,60,300],
                              unit=["compact","full","cn"]).items():
         if obj.get(key) in allowed:
             result[key] = obj[key]
@@ -172,13 +172,17 @@ EVENTS_ORDER = {
 }
 
 
-def detail(index, fid, start, end, model, page, all_rows=False, hour=None, order=None):
+def detail(index, fid, start, end, model, page, all_rows=False, hour=None, order=None, bounds=None):
     start_day = datetime.strptime(start, "%Y-%m-%d")
     end_day = datetime.strptime(end, "%Y-%m-%d")
     if end_day <= start_day or hour is not None and (
             not 0 <= hour < 24 or (end_day-start_day).days != 1):
         raise ValueError("Invalid detail interval")
     start_ms, end_ms = (int(d.timestamp()*1000) for d in (start_day, end_day))
+    if bounds is not None:
+        if hour is not None or not start_ms <= bounds[0] < bounds[1] <= end_ms:
+            raise ValueError("Invalid live bounds")
+        start_ms, end_ms = bounds
     cond = "fid=? AND ms>=? AND ms<?"
     args = [fid,start_ms,end_ms]
     if model:

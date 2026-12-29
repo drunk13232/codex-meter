@@ -19,8 +19,9 @@ from urllib.parse import urlsplit, parse_qs
 
 from indexer import home, data_dir, Index, database
 from report import overview, detail, load_prefs, store_prefs
+from activity import Measurements, activity, now_ms
 
-ASSETS = {"/":"index.html", "/app.js":"app.js", "/stats.js":"stats.js", "/trace.js":"trace.js",
+ASSETS = {"/":"index.html", "/app.js":"app.js", "/stats.js":"stats.js", "/trace.js":"trace.js", "/live.js":"live.js",
           "/style.css":"style.css", "/mark.svg":"mark.svg"}
 TYPES = {".html":"text/html; charset=utf-8", ".js":"text/javascript; charset=utf-8",
          ".css":"text/css; charset=utf-8", ".svg":"image/svg+xml"}
@@ -52,6 +53,9 @@ class Dashboard(ThreadingHTTPServer):
         self.data = data
         self.prefs = load_prefs(data)
         self.index = Index(root, data)
+        self.timers = Measurements(self.index.db)
+        self.timer_lock = threading.Lock()
+        self.sync_queued = False
         self.secret = secrets.token_urlsafe(32)
         self.lock = threading.Lock()
         self.last_client = self.last_sync = time.monotonic()
@@ -72,7 +76,8 @@ class Dashboard(ThreadingHTTPServer):
             threading.Thread(target=self.shutdown,daemon=True).start()
             self.idle = 0
         interval = self.prefs["refresh"]
-        if interval and now-self.last_sync>=interval and not self.index.status["busy"]:
+        if (self.sync_queued or interval and now-self.last_sync>=interval) and not self.index.status["busy"]:
+            self.sync_queued = False
             self.sync()
 
     def dataset(self):
@@ -145,17 +150,42 @@ class Handler(BaseHTTPRequestHandler):
                 if url.path == "/api/sync":
                     s.sync(body.get("full") is True)
                     return self.send(s.index.status.copy())
+                if url.path == "/api/timer":
+                    try:
+                        with s.timer_lock:
+                            record = s.timers.change(body.get("action"), body.get("running"), now_ms())
+                    except ValueError as exc:
+                        return self.send({"error":str(exc)},409)
+                    if record[1]:
+                        # Obtain one final snapshot even if automatic scans are disabled.
+                        if s.index.status["busy"]:
+                            s.sync_queued = True
+                        else:
+                            s.sync()
+                    return self.send(dict(record=record,timers=s.timers.entries))
             elif url.path == "/api/status":
-                return self.send(dict(**s.index.status, prefs=s.prefs))
+                return self.send(dict(**s.index.status, prefs=s.prefs,timers=s.timers.entries,
+                                      timerIssue=s.timers.issue,queued=s.sync_queued))
             elif url.path == "/api/data":
                 return self.send(s.dataset(),zipped=True)
+            elif url.path == "/api/live":
+                q = parse_qs(url.query, max_num_fields=2)
+                version = int(q["version"][0])
+                if version != s.index.status["version"]:
+                    return self.send(dict(changed=True))
+                start,end = s.timers.bounds(q["window"][0],now_ms())
+                result = activity(s.index,start,end)
+                if version != s.index.status["version"]:
+                    return self.send(dict(changed=True))
+                return self.send(gzip.compress(encode(result),compresslevel=2),zipped=True)
             elif url.path == "/api/events":
                 q = parse_qs(url.query, max_num_fields=10)
                 page = min(1000000,max(0,int(q.get("page",["0"])[0])))
                 hour = int(q["hour"][0]) if "hour" in q else None
+                bounds = (int(q["lo"][0]),int(q["hi"][0])) if "lo" in q or "hi" in q else None
                 return self.send(detail(s.index, int(q["id"][0]), q["from"][0],
                                         q["until"][0],q.get("model",[""])[0],page,q.get("all")==["1"],
-                                        hour,q.get("order",[None])[0]))
+                                        hour,q.get("order",[None])[0],bounds))
             self.send({},404)
         except (ConnectionError, TimeoutError):
             pass

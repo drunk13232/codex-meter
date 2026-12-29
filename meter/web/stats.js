@@ -1,4 +1,4 @@
-// The browser only receives per-hour, per-session and per-model aggregates.
+// Overview and activity windows share the same counters and grouping rules.
 export const pad = n => String(n).padStart(2,'0')
 export function iso(d=new Date()) {
   return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`
@@ -28,16 +28,19 @@ export function decode(data){
     data.sessions[id]={id:+id,key,title:title||`会话 · ${key.slice(-8)}`,project,kind,archived,chat}
   }
   const weekdays=new Map()
-  data.rows=data.rows.map(([fid,time,mi,input,cache,output,reason,total,writes,count,peak,start,end])=>{
-    const s=data.sessions[fid],day=parseKey(time)
+  data.rows=data.rows.map(row=>{
+    const time=row[1],day=parseKey(time)
     if(day<first)first=day
     if(!weekdays.has(day))weekdays.set(day,(date(day).getDay()+6)%7)
-    const fresh=Math.max(0,input-cache)
-    return {fid,day,hour:time%100,weekday:weekdays.get(day),mi,pi:s.project,kind:s.kind,
-      chat:s.chat,archived:s.archived,input,cache,fresh,output,net:fresh+output,reason,total,writes,count,peak,start,end}
+    return decodeRow(data,row,day,time%100,weekdays.get(day))
   })
   data.first=first
   return data
+}
+export function decodeRow(data,[fid,,mi,input,cache,output,reason,total,writes,count,peak,start,end],day,hour,weekday){
+  const s=data.sessions[fid],fresh=Math.max(0,input-cache)
+  return {fid,day,hour,weekday,mi,pi:s.project,kind:s.kind,
+    chat:s.chat,archived:s.archived,input,cache,fresh,output,net:fresh+output,reason,total,writes,count,peak,start,end}
 }
 export function period(f,first,today=iso()){
   let from=today,to=today
@@ -64,7 +67,7 @@ export function blank(key){
   return {key,total:0,input:0,fresh:0,cache:0,writes:0,output:0,reason:0,net:0,hit:0,count:0,peak:0,
           cost:0,priced:0,active:0,avg:0,start:Infinity,end:0,ids:new Set(),models:new Set()}
 }
-function credit(g,r,rate){
+export function credit(g,r,rate){
   g.total+=r.total
   g.input+=r.input
   g.cache+=r.cache

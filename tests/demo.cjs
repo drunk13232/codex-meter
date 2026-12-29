@@ -30,7 +30,8 @@ function makeDemo(home){
         const model=role===2?'codex-auto-review':models[random(models.length)]
         const events=[]
         const entries=[count,Math.ceil(count*.26),2+random(4)][role]
-        const stamp=i=>new Date(Math.min(now.getTime(),start.getTime()+((8+task*2)*60+i)*60000)).toISOString()
+        const stamp=i=>new Date(day?start.getTime()+((8+task*2)*60+i)*60000:
+          now.getTime()-((entries-i)*(3400-task*385-role*173)/entries+task*38+6)*1000).toISOString()
         const append=(type,payload,i=0)=>events.push(JSON.stringify({timestamp:stamp(i),type,payload}))
         append('session_meta',{id,session_id:root,parent_thread_id:role?root:undefined,
           source:role?'subagent':'cli',cwd:'C:/demo/'+projects[project]})

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import {decode,analyze,buckets,period,shift,csv,chartPeriod,summarize} from '../meter/web/stats.js'
 import {traceReport,traceExport,spanLabel} from '../meter/web/trace.js'
+import {decodeActivity,liveReport,sliceOf,duration,activeTimer} from '../meter/web/live.js'
 const d=decode({projects:['P','Q'],models:['A','B'],sessions:{1:['main','One',0,0,false],2:['child','Two',1,1,true]},
  rows:[[1,2024030111,0,100,60,30,10,130,0,1,130,1,1],
        [1,2024022910,0,200,40,10,4,210,0,2,120,2,2],
@@ -28,6 +29,32 @@ assert.equal(analyze(d,{...f,kind:'0'},p,'2024-03-01').total.total,340)
 assert.equal(analyze(d,{...f,archive:'1',model:'B',project:'Q'},p,'2024-03-01').total.total,510)
 assert.equal(csv([['="hello"',42,' @hidden']]),'\ufeff"\'=""hello""","42","\' @hidden"')
 console.log('PASS · local dates, comparison, filters, cache, pricing, monthly scope, CSV')
+{
+  const start=new Date(2024,1,29,23,59,59,500).getTime()
+  const record={start,end:start+2456,step:1000,rows:[
+    [1,0,'A',100,60,30,10,130,0,1,130,start,start],
+    [2,2,'B',500,400,10,3,510,10,1,510,start+2000,start+2000]]}
+  const snapshot=decodeActivity(record,d)
+  const live=liveReport(snapshot,d,{...f,hour:10},p)
+  assert.equal(live.from,'2024-02-29')
+  assert.equal(live.to,'2024-03-01')
+  assert.equal(live.total.total,640)
+  assert.equal(live.total.net,180)
+  assert.equal(live.total.priced,130)
+  assert.equal(live.total.cost,230/1e6)
+  assert.deepEqual(live.series.map(g=>g.count),[1,0,1])
+  const focus=liveReport(sliceOf(live,2),d,f,p)
+  assert.equal(focus.series.length,1)
+  assert.equal(focus.bounds.end,record.end)
+  assert.equal(focus.total.net,110)
+  assert.equal(liveReport(snapshot,d,{...f,kind:'1',archive:'1',project:'Q',model:'B'},p).total.total,510)
+  assert.equal(liveReport({...snapshot,rows:[]},d,f,p).total.total,0)
+  assert.equal(decodeActivity(record,{...d,models:['A']}),null)
+  assert.equal(duration(90060000),'25:01:00')
+  assert.equal(activeTimer([[start,0]]),start)
+  assert.equal(activeTimer([[start,start+2]]),0)
+  console.log('PASS · live timestamps, empty intervals, drilldowns, cross-midnight filters, cost and stale metadata')
+}
 const grouped=decode({projects:['a','b'],models:['One','Two'],chats:{1:['id','task',true],4:['orphan','',false]},
  sessions:{1:['main','task',0,0,false,1],2:['agent','',1,1,false,1],3:['review','',1,2,false,1],4:['solo','',0,2,true,4]},
  rows:[[1,2024022810,0,50,45,10,5,60,0,1,60,1,1],

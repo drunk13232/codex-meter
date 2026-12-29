@@ -1,5 +1,6 @@
 import {pad,iso,date,shift,days,decode,analyze,chartPeriod,summarize,buckets,csv} from './stats.js'
 import {traceReport,traceExport,traceView,traceTypes,traceMetrics,spanLabel,tracePageSize} from './trace.js'
+import {windows,activeTimer,duration,stamp,interval,decodeActivity,liveReport,sliceOf,liveRanges,liveView,pointText,livePageSize} from './live.js'
 
 const $=s=>document.querySelector(s)
 const html=s=>String(s??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'","&#39;")
@@ -35,7 +36,7 @@ const paths={
  trend:'M3 17l6-6 4 4 8-10m-6 0h6v6',
 }
 const icon=(k,w=18)=>`<svg class="i" width="${w}" height="${w}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${paths[k]}"/></svg>`
-const pages={overview:['用量总览','home'],calendar:['活跃日历','calendar'],trace:['用量追踪','trend'],chats:['对话分析','threads'],sessions:['会话明细','chat'],projects:['项目分析','folder'],models:['模型分析','box'],cost:['额度与费用','coin'],settings:['设置与数据','gear']}
+const pages={overview:['用量总览','home'],live:['实时用量','clock'],calendar:['活跃日历','calendar'],trace:['用量追踪','trend'],chats:['对话分析','threads'],sessions:['会话明细','chat'],projects:['项目分析','folder'],models:['模型分析','box'],cost:['额度与费用','coin'],settings:['设置与数据','gear']}
 const colors=['#555bea','#17b79c','#f49a45','#8a61d9','#388be5','#e85b83']
 const metrics={total:'总 Token',input:'输入 Token',output:'输出 Token',hit:'缓存命中率',net:'去缓存用量',cache:'缓存输入',fresh:'未缓存输入',reason:'推理输出',count:'用量记录',active:'活跃会话',peak:'单次峰值',avg:'平均每次',cost:'估算费用'}
 const kinds=['主会话','子代理','自动审核']
@@ -46,11 +47,17 @@ let tipTimer,lastFetch=0,lastPoll=0,polling=false,shownDay=iso(),detailId=0,deta
 let splitMode='roles',rankBy='total',lastAnalysis='',openChat=null,chatPage=0,chatRole='',recentMode='chats'
 let actualStep='day',traceFocus=null,traceBase='',traceType='projects',traceMetric='total',traceSort='impact'
 let traceResult,inspection=null,inspectPage=0,eventOrder='latest',traceIndex=0,traceTimeline=[]
+let liveWindow='',liveSnapshot=null,liveType='chats',liveSort='end',liveMeasure='total',timerBusy=false
+let timers=[],timerRevision=0,liveRevision=0,finishing=false
+const refreshOptions=[[5,'5 秒'],[15,'15 秒'],[30,'30 秒'],[60,'1 分钟'],[300,'5 分钟'],[0,'仅手动']]
+const selectedTimer=()=>timers.find(t=>String(t[0])===liveWindow)
+const liveKey=source=>[liveWindow,selectedTimer()?.[1],source.version,source.private].join('/')
 const activeFilters=()=>page==='trace'?{...filters,...traceFocus,compareFrom:traceBase}:filters
 const detailScope=()=>inspection?.scope||a
 const roleColors=[colors[0],colors[1],colors[2]]
 const listNames={chats:'对话',projects:'项目',models:'模型',sessions:'会话'}
-const newTotals=()=>rankBy==='net'?'去缓存用量':'总 Token'
+const basisForList=()=>page==='live'?liveMeasure:rankBy
+const newTotals=()=>basisForList()==='net'?'去缓存用量':'总 Token'
 const dialog=$('#modal')
 const auth=location.hash.slice(1)
 if(/^[\w-]{43}$/.test(auth)){
@@ -101,7 +108,7 @@ function applyTheme(){
   $('[data-action=privacy]').classList.toggle('active',!!prefs?.private)
 }
 function nav(){
-  $('#nav').innerHTML=Object.entries(pages).slice(0,-1).map(([k,[name,symbol]],i)=>`${i===0?'<small>数据概览</small>':i===2?'<small>用量分析</small>':k==='cost'?'<small>管理</small>':''}<a href="#${k}" ${page===k?'aria-current="page"':''}>${icon(symbol,19)}${name}</a>`).join('')
+  $('#nav').innerHTML=Object.entries(pages).slice(0,-1).map(([k,[name,symbol]],i)=>`${i===0?'<small>数据概览</small>':k==='trace'?'<small>用量分析</small>':k==='cost'?'<small>管理</small>':''}<a href="#${k}" ${page===k?'aria-current="page"':''}>${icon(symbol,19)}${name}${k==='live'&&activeTimer(timers)?'<span class="timer-flag">计量中</span>':''}</a>`).join('')
   $('[data-action=settings]').innerHTML=icon('gear',19)+'设置与数据'
   $('[data-action=settings]').classList.toggle('active',page==='settings')
   $('#heading').textContent=pages[page][0]
@@ -137,26 +144,53 @@ async function poll(force=false){
   polling=true
   lastPoll=Date.now()
   try{
-    const last=prefs
+    const last=prefs,rev=timerRevision
     status=await api('status')
+    if(rev!==timerRevision||timerBusy)return
     const privacyChanged=data&&status.prefs.private!==data.private
     prefs=status.prefs
     const prefsChanged=!!last&&JSON.stringify(last)!==JSON.stringify(prefs)
     if(!last||prefsChanged)applyTheme()
     if(privacyChanged&&dialog.open)dialog.close()
-    if(privacyChanged){filters.project='';query='';traceResult=null;inspection=null;$('#view').replaceChildren();$('#filters').replaceChildren();hideTip()}
+    if(privacyChanged){filters.project='';query='';traceResult=null;inspection=null;liveSnapshot=null;$('#view').replaceChildren();$('#filters').replaceChildren();hideTip()}
     const canRefresh=!composing&&!dialog.open&&document.visibilityState==='visible'
+    const timersChanged=JSON.stringify(timers)!==JSON.stringify(status.timers||[])
+    if(canRefresh||!data||privacyChanged)timers=status.timers||[]
+    if(!liveWindow||(!selectedTimer()&&!windows.some(([k])=>k===liveWindow))){
+      liveWindow=String(activeTimer(timers)||'m60')
+    }
+    let newer=null,windowChanged=false
     if(force||!data||privacyChanged||canRefresh&&(shownDay!==iso()||data.version!==status.version&&(!status.busy||Date.now()-lastFetch>3200))){
-      const newer=decode(await api('data'))
+      newer=decode(await api('data'))
       if(newer.private!==prefs.private){forceNext=true;return}
-      if(!force&&!privacyChanged&&data&&(dialog.open||composing))return
+    }
+    // Render metadata and exact activity rows from the same index revision.
+    // A dialog continues to use the snapshot it opened with.
+    if(page==='live'&&(canRefresh||!data||privacyChanged)){
+      const src=newer||data,key=liveKey(src)
+      const rolling=!selectedTimer()?.[1]
+      const pending=!!(finishing&&selectedTimer()?.[1]&&(status.busy||status.queued))
+      if(key!==liveSnapshot?.key||force||pending!==finishing||
+         rolling&&Date.now()-liveSnapshot.fetched>=4500){
+        const raw=await api('live?'+new URLSearchParams({window:liveWindow,version:src.version}))
+        if(page==='live'&&key===liveKey(src)&&rev===timerRevision){
+          const result=raw.changed?null:decodeActivity(raw,src)
+          if(!result){renderStatus();return}
+          if(dialog.open&&!privacyChanged)return
+          liveSnapshot={...result,key,fetched:Date.now()}
+          liveRevision++;windowChanged=true;finishing=pending
+        }
+      }
+    }
+    if(rev!==timerRevision||data&&!privacyChanged&&(dialog.open||composing))return
+    if(newer){
       data=newer;shownDay=iso();lastFetch=Date.now()
       lastAnalysis=''
       if(filters.project&&!data.projects.some(p=>p.name===filters.project))filters.project=''
       if(filters.model&&!data.models.includes(filters.model))filters.model=''
       if(page!=='settings'||force||!a||privacyChanged)render(true)
       else updateDiagnostics()
-    }else if(prefsChanged&&canRefresh)render(true)
+    }else if((prefsChanged||timersChanged||windowChanged)&&canRefresh)render(true)
     renderStatus()
   }catch(err){disconnected(err)}
   finally{polling=false;if(forceNext){forceNext=false;poll(true)}}
@@ -166,7 +200,7 @@ async function save(change){
   applyTheme()
   if(prefs.private!==data.private){
     $('#view').innerHTML='';$('#filters').innerHTML='';$('#tip').hidden=true
-    filters.project='';query='';traceResult=null;inspection=null;await poll(true)
+    filters.project='';query='';traceResult=null;inspection=null;liveSnapshot=null;await poll(true)
   }else render()
 }
 function filterBar(){
@@ -176,8 +210,9 @@ function filterBar(){
   const range=activeFilters().range
   const txt=a.hour!==null?dateText(a.from)+' '+pad(a.hour)+':00':a.length===1?a.from:range==='custom'?a.from+' 至 '+a.to:dateText(a.from)+' – '+dateText(a.to)
   $('#filters').innerHTML=`<div class="toolbar">
-    <div class="ranges">${ranges.map(([key,name])=>action('period',name,'',range===key?'on':'',key)).join('')}</div>
-    ${action('dates',html(txt),'calendar','datebtn '+(range==='custom'?'active':''))}
+    ${page==='live'?liveRanges(liveWindow,timers,{action,select}):
+      `<div class="ranges">${ranges.map(([key,name])=>action('period',name,'',range===key?'on':'',key)).join('')}</div>`+
+      action('dates',html(txt),'calendar','datebtn '+(range==='custom'?'active':''))}
     <div class="spacer"></div>
     ${action('project-filter','<span>'+html(filters.project?data.projects.find(p=>p.name===filters.project)?.label:'全部项目')+'</span>'+icon('down',14),'folder','project-select '+(filters.project?'active':''))}
     ${select('model-filter','模型筛选',[['','全部模型'],...data.models.map(m=>[m,m])],filters.model,filters.model?'active':'')}
@@ -191,19 +226,59 @@ function render(preserve=false){
   const scroll=preserve?Array.from(document.querySelectorAll('#view .scroll'),el=>el.scrollLeft):[]
   const focus=preserve&&active?.id?active.id:null
   $('#tip').hidden=true
-  const signature=JSON.stringify([activeFilters(),prefs.rates,iso()])
+  if(page==='live'&&liveSnapshot?.key!==liveKey(data)){
+    nav()
+    $('[data-action=export]').disabled=true
+    $('#filters').replaceChildren()
+    $('#view').innerHTML='<div class="panel empty" role="status">正在读取这个时段的用量…</div>'
+    return
+  }
+  const signature=JSON.stringify([activeFilters(),prefs.rates,iso(),page==='live'?liveRevision:null])
   if(lastAnalysis!==signature){
-    a=analyze(data,activeFilters(),prefs)
+    a=page==='live'?liveReport(liveSnapshot,data,filters,prefs):analyze(data,activeFilters(),prefs)
     lastAnalysis=signature
   }
   nav();filterBar();limitRail()
   const pending=(page==='chats'||page==='trace'&&traceType==='chats')&&pendingChats()
-  $('[data-action=export]').disabled=pending
+  $('[data-action=export]').disabled=pending||page==='live'&&(!a.total.count||finishing)
   $('#view').innerHTML=pending?`<div class="panel empty">${icon('threads',30)}<h2>正在关联主对话和子会话</h2><p>完成后自动显示汇总。你可以先查看原始会话明细。</p><a class="link" href="#sessions">查看会话明细 ${icon('right',14)}</a></div>`:
-    page==='settings'?settings():page==='cost'?costView():page==='trace'&&data.rows.length?tracking():!a.rows.length?empty():page==='overview'?overview():page==='calendar'?calendar():analysis()
+    page==='live'?livePanel():page==='settings'?settings():page==='cost'?costView():page==='trace'&&data.rows.length?tracking():!a.rows.length?empty():page==='overview'?overview():page==='calendar'?calendar():analysis()
   if(old&&$('#search')){$('#search').focus({preventScroll:true});$('#search').setSelectionRange(...old)}
   else if(focus)document.getElementById(focus)?.focus({preventScroll:true})
   if(scroll.length)document.querySelectorAll('#view .scroll').forEach((el,i)=>el.scrollLeft=scroll[i]||0)
+}
+function livePanel(){
+  const pending=pendingChats(),type=pending&&liveType==='chats'?'sessions':liveType
+  listPage=Math.min(listPage,Math.max(0,Math.ceil(a[type].length/livePageSize)-1))
+  return liveView(a,{timers,selected:liveWindow,issue:status.timerIssue,measure:liveMeasure,
+    prefs,sort:liveSort,type,page:listPage,pending,finishing,step:liveSnapshot.step},
+    {icon,select,action,tabs,label,num,whole,table,pager,html,refreshOptions})
+}
+function switchLive(key){
+  liveWindow=String(key);liveSnapshot=null;listPage=0
+  render();poll(polling)
+}
+async function changeTimer(action){
+  if(timerBusy)return
+  timerBusy=true
+  try{
+    const result=await api('timer',{action,running:activeTimer(timers)})
+    timers=result.timers
+    liveWindow=String(result.record[0])
+    finishing=action==='stop'
+  }finally{
+    timerBusy=false;timerRevision++;switchLive(liveWindow)
+  }
+}
+function openLiveGroup(type,key){
+  const f={...filters}
+  let name='分时用量',snapshot=liveSnapshot
+  if(type==='project')name=f.project=data.projects[key].name
+  else if(type==='model')name=f.model=data.models[key]
+  else snapshot=sliceOf(a,key)
+  const scope=liveReport(snapshot,data,f,prefs)
+  inspection={scope,name,side:'实时用量',type:'live',field:liveMeasure}
+  inspectSessions()
 }
 function empty(){
   const logs=data.rows.length
@@ -378,15 +453,15 @@ function groupName(g,type){
 function projectsOf(g,full=false){
   return [...g.projects].map(i=>data.projects[i][full?'name':'label']).join(' / ')
 }
-function roleBar(g,basis=rankBy){
+function roleBar(g,basis=basisForList()){
   const parts=basis==='net'?g.partsNet:g.parts
   const text=parts.map((n,i)=>kinds[i]+' '+whole(n)).join(' · ')
   return `<div class="role-bar" role="img" aria-label="${text}" title="${text}">${parts.map((n,i)=>`<i style="width:${pc(n,g[basis])}%;background:${roleColors[i]}"></i>`).join('')}</div>`
 }
 function table(rows,type,brief=false){
-  const focus=brief&&type==='sessions'&&inspection?inspection.field:null
+  const focus=brief&&type==='sessions'&&inspection?inspection.field:page==='live'&&liveSort==='output'?'output':null
   const extra=focus&&!['total','net','hit','active'].includes(focus)?focus:'count'
-  const cols=type==='chats'?['total','net','parts','active','end']:brief?['total','net',extra,'hit','end']:['total','net','input','cache','output','reason','hit',...type==='sessions'?[]:['active'],'count','peak','avg','cost','end']
+  const cols=type==='chats'?['total','net','parts',focus==='output'?'output':'active','end']:brief?['total','net',extra,'hit','end']:['total','net','input','cache','output','reason','hit',...type==='sessions'?[]:['active'],'count','peak','avg','cost','end']
   const fields={...metrics,name:listNames[type],end:'最近活动'}
   const mode={projects:'project',models:'model',sessions:'detail',chats:'chat'}[type]
   return `<div class="scroll"><table class="${type}-table"><thead><tr>${['name',...cols].map(k=>{
@@ -505,18 +580,19 @@ function inspect(key,previous){
 }
 function inspectSessions(p=0){
   if(!inspection)return
-  const {scope:g,name,side}=inspection
+  const {scope:g,name,side,field}=inspection
   inspectPage=p;openChat=null
-  const rows=[...g.sessions].sort((x,y)=>y[traceMetric]-x[traceMetric]||y.total-x.total)
+  const rows=[...g.sessions].sort((x,y)=>y[field]-x[field]||y.total-x.total)
   modal(side+' · 关联会话',`<div class="detail-meta"><h3>${html(name)}</h3>
-      <p>${spanLabel(g.from,g.to,g.hour)} · ${whole(g.total.active)} 个会话</p></div>
+      <p>${scopeTime(g)} · ${whole(g.total.active)} 个会话</p></div>
     ${strip([['总 Token',label(g.total,'total',true),whole(g.total.count)+' 条记录'],['去缓存用量',label(g.total,'net',true),'未缓存输入加输出'],
         ['输出 Token',label(g.total,'output',true),'推理 '+num(g.total.reason,true)],['缓存命中率',label(g.total,'hit'),'缓存输入 '+num(g.total.cache,true)]])}
-    <div class="panel-head"><h3>按${metrics[traceMetric]}排序</h3><small>点击会话查看逐次响应</small></div>
+    <div class="panel-head"><h3>按${metrics[field]}排序</h3><small>点击会话查看逐次响应</small></div>
     ${table(rows.slice(p*12,(p+1)*12),'sessions',true)}${pager(p,rows.length,12,'inspect-page')}`,'drawer chat-drawer')
 }
 const backToSessions=()=>inspection&&inspection.type!=='chats'?action('inspect-back','返回关联会话','bars','link'):''
-const scopeCaption=g=>(inspection?inspection.side+' · ':'')+spanLabel(g.from,g.to,g.hour)+' · '+html(g.model||'全部模型')
+const scopeTime=g=>g.bounds?interval(g.bounds,true):spanLabel(g.from,g.to,g.hour)
+const scopeCaption=g=>(inspection?inspection.side+' · ':'')+scopeTime(g)+' · '+html(g.model||'全部模型')
 function heat(value,max){
   return !value?'':`style="--heat:${Math.round(9+89*Math.sqrt(value/max))}%;--ink:${value/max>.39?'#fff':'var(--text)'}"`
 }
@@ -558,8 +634,10 @@ function limitRow([used,minutes,at]){
 }
 function limitRail(){
   const lim=data.limits.find(l=>l.id==='codex')||data.limits[0]
-  const ratio=pc(a.month.total,prefs.budget)
-  const budget=prefs.budget?`<div class="quota-row"><div><span>本月预算</span><b>${percent(ratio)}</b></div>${track(ratio,ratio>=80?'#ee9146':'var(--accent)')}<small>${ratio>=100?'已超出预算':ratio>=80?'即将用完':'剩余 '+num(prefs.budget-a.month.total,true)}</small></div>`:''
+  const today=iso(),first=today.slice(0,8)+'01'
+  const used=a.bounds&&prefs.budget?data.rows.reduce((n,r)=>n+(r.day>=first&&r.day<=today?r.total:0),0):a.month.total
+  const ratio=pc(used,prefs.budget)
+  const budget=prefs.budget?`<div class="quota-row"><div><span>本月预算</span><b>${percent(ratio)}</b></div>${track(ratio,ratio>=80?'#ee9146':'var(--accent)')}<small>${ratio>=100?'已超出预算':ratio>=80?'即将用完':'剩余 '+num(prefs.budget-used,true)}</small></div>`:''
   $('#limit').innerHTML=lim||budget?`<a class="quota" href="#cost" title="${lim?'日志快照 · '+when(lim.at,true):'本月用量'}"><div><b>${icon('gauge',16)} ${lim?'额度快照':'用量预算'}</b>${icon('right',14)}</div>${lim?lim.windows.slice(0,2).map(limitRow).join(''):''}${budget}</a>`:''
 }
 function costView(){
@@ -599,6 +677,7 @@ function help(){
   <p><b>去缓存用量</b>　未缓存输入加输出，适合与 Codex 的简略用量对照。单次使用可能反复带入相同上下文，总量会高于手动输入的文字量。</p>
   <p><b>记录与会话</b>　优先读取逐次响应的 usage。旧格式按累计值差额计算，首条优先采用单次用量。合并配对快照，排除可识别的继承记录与重复计数。一次提问可能包含多次响应。</p>
   <p><b>范围</b>　当日本地时间 00:00 起统计，跨日会话按响应时间分摊。上期取之前相同天数，包含完整自然日。pp 指百分点。默认包含主会话、子代理、自动审核和归档记录。</p>
+  <p><b>实时用量</b>　按日志中的响应时间统计，包含起点，排除终点。计量记录只保存起止时间，回看时按现有日志和筛选重新计算。结束时会检查新增日志。分时图中每根柱表示该时段的用量，平均速率使用整段时长。</p>
   <p><b>统计边界</b>　只覆盖本机保留的日志。缺失、清理、跨设备、日志格式变更或手动复制会影响完整性。模型优先取响应记录，其次取轮次上下文。额度使用日志快照。</p></div>`
 }
 function settings(){
@@ -606,14 +685,14 @@ function settings(){
   return `<section class="panel"><div class="panel-head"><h2>显示与刷新</h2></div>
     ${setting('外观','切换浅色、深色或跟随系统',select('theme','外观',[['light','浅色'],['dark','深色'],['system','跟随系统']],prefs.theme))}
     ${setting('数字格式','将鼠标停在数值上可查看完整数字',select('unit','数字格式',[['compact','K / M / B'],['cn','万 / 亿'],['full','完整数字']],prefs.unit))}
-    ${setting('自动刷新','窗口打开后，仅检查变更的日志',select('refresh','自动刷新',[[15,'15 秒'],[30,'30 秒'],[60,'1 分钟'],[300,'5 分钟'],[0,'仅手动']],prefs.refresh))}
+    ${setting('自动刷新','窗口打开后，仅检查变更的日志',select('refresh','自动刷新',refreshOptions,prefs.refresh))}
     ${setting('隐私模式','在界面与新导出中隐藏项目路径、会话标题和原始 ID。',action('privacy-setting',prefs.private?'已开启 · 关闭':'开启',prefs.private?'hidden':'eye'))}
     ${setting('费用估算','按模型自定义每百万 Token 的美元单价',action('prices','管理单价','coin'))}
     </section>
     <section class="panel source"><div class="panel-head"><h2>本机数据源</h2>${action('rebuild','重建索引','sync')}</div>
     <code>${html(data.home)}</code><p class="note">只读扫描 sessions 和 archived_sessions 中的 JSONL 与 Zstandard 压缩日志。会话名称来自 session_index.jsonl。程序只在本机提供面板，索引保存在 EXE 旁的 .meter 目录，不保存对话正文。显示时间采用系统本地时区。</p>
     <div id="diagnostics">${diagnostics()}</div></section>
-    <section class="panel"><div class="panel-head"><h2>统计口径</h2><small>Codex Meter · v1.2</small></div>${help()}</section>`
+    <section class="panel"><div class="panel-head"><h2>统计口径</h2><small>Codex Meter · v1.3</small></div>${help()}</section>`
 }
 function modal(title,body,cls=''){
   $('#tip').hidden=true
@@ -637,10 +716,10 @@ function form(title,fields,submit,cls='',caption='确定'){
 function projectFilter(){
   modal('选择项目',`<label class="search">${icon('search')}<input type="search" id="project-query" autofocus placeholder="搜索项目名称或路径" aria-label="查找项目"></label><div id="choices"></div>`)
   const volumes=new Map()
-  for(const r of data.rows){
+  for(const r of a.bounds?liveSnapshot.rows:data.rows){
     if(r.day<a.from||r.day>a.to||(filters.model&&filters.model!==data.models[r.mi])||
        (filters.kind!==''&&r.kind!==+filters.kind)||(filters.archive!==''&&r.archived!==!!+filters.archive))continue
-    volumes.set(r.pi,(volumes.get(r.pi)||0)+r[rankBy])
+    volumes.set(r.pi,(volumes.get(r.pi)||0)+r[basisForList()])
   }
   const ordered=[...data.projects].sort((p,q)=>(volumes.get(q.i)||0)-(volumes.get(p.i)||0))
   function update(){
@@ -670,7 +749,7 @@ function prices(){
 }
 function eventRows(events){
   return [['时间','模型','总 Token','去缓存用量','未缓存输入','输入','缓存输入','输出','推理输出','缓存写入','模型上下文窗口'],
-    ...events.map(([,ms,m,i,c,o,r,t,w,win])=>[when(ms,true),m,t,Math.max(0,i-c)+o,Math.max(0,i-c),i,c,o,r,w,win||''])]
+    ...events.map(([,ms,m,i,c,o,r,t,w,win])=>[detailScope().bounds?stamp(ms):when(ms,true),m,t,Math.max(0,i-c)+o,Math.max(0,i-c),i,c,o,r,w,win||''])]
 }
 function chatDetail(gid,role='',p=0){
   const scope=detailScope(),g=scope.byChat.get(gid)
@@ -678,7 +757,7 @@ function chatDetail(gid,role='',p=0){
   const chat=data.chats[gid]
   if(pendingChats())return toast('对话归集完成后即可查看')
   openChat=gid;chatRole=role;chatPage=p
-  const sort=inspection?.field||rankBy
+  const sort=inspection?.field||basisForList()
   const basis=sort==='net'?'net':'total'
   const members=[...g.ids].map(fid=>scope.bySession.get(fid)).sort((x,y)=>y[sort]-x[sort])
   const filtered=role===''?members:members.filter(v=>data.sessions[v.key].kind===+role)
@@ -706,6 +785,7 @@ async function detail(fid,p=0,order='latest'){
   detailId=fid;eventOrder=order
   const params=new URLSearchParams({id:fid,from:scope.from,until:shift(scope.to,1),model:scope.model,page:p,order})
   if(scope.hour!==null)params.set('hour',scope.hour)
+  if(scope.bounds){params.set('lo',scope.bounds.start);params.set('hi',scope.bounds.end)}
   detailParams=params.toString()
   modal('会话明细',`<div class="detail-meta">${backToSessions()}${pendingChats()?'':action('parent-chat',openChat===s.chat?'返回对话用量':'查看所属对话','threads','link',s.chat)}<h3>${html(s.title)}</h3><p>${html(data.projects[s.project].name)} · ${kinds[s.kind]} ${s.archived?' · 已归档':''}</p>
     <code>${html(s.key)}</code>${prefs.private?'':action('copy','复制 ID','copy','link')}
@@ -730,7 +810,7 @@ function download(rows,format,name,scope=a){
   const payload=format==='csv'?csv(rows):JSON.stringify(rows.slice(1).map(row=>Object.fromEntries(rows[0].map((k,i)=>[k,row[i]]))),null,2)
   const url=URL.createObjectURL(new Blob([payload],{type:format==='csv'?'text/csv;charset=utf-8':'application/json'}))
   const anchor=document.createElement('a')
-  const hour=scope.hour===null?'':'_'+pad(scope.hour)+'h'
+  const hour=scope.bounds?'_'+scope.bounds.start+'-'+scope.bounds.end:scope.hour===null?'':'_'+pad(scope.hour)+'h'
   anchor.href=url;anchor.download='codex-'+name+'-'+scope.from+'_'+scope.to+hour+'.'+format
   document.body.append(anchor);anchor.click();anchor.remove()
   setTimeout(()=>URL.revokeObjectURL(url),20000)
@@ -746,23 +826,25 @@ function exportDialog(){
       ()=>download(traceExport(snapshot,metrics),$('#format').value,'trace-'+snapshot.type),'','导出文件')
     return
   }
-  const options=[['day','每日用量'],['chats','按对话汇总'],['projects','项目汇总'],['models','模型汇总'],['sessions','会话列表']].filter(([type])=>type!=='chats'||!pendingChats())
+  const options=[a.bounds?['timeline','分时用量']:['day','每日用量'],['chats','按对话汇总'],['projects','项目汇总'],['models','模型汇总'],['sessions','会话列表']].filter(([type])=>type!=='chats'||!pendingChats())
   if(!a.total.count)return toast('当前范围没有可导出的数据')
   form('导出用量',`<p id="export-total"></p>
-    <label>统计维度${select('dimension','统计维度',options,options.some(([k])=>k===page)?page:'day')}</label>
+    <label>统计维度${select('dimension','统计维度',options,options.some(([k])=>k===page)?page:options[0][0])}</label>
     <label>文件格式${select('format','文件格式',[['csv','CSV · Excel 兼容'],['json','JSON']],'csv')}</label>
     <p class="note">按当前日期、项目、模型及会话筛选导出。选择当前列表时保留搜索条件。${prefs.private?'已隐藏会话 ID、标题与项目路径。':'项目和会话导出可能包含名称、路径和会话 ID，共享前可开启隐私模式。'}</p>`,()=>{
       const type=$('#dimension').value
-      const head={day:['日期'],projects:['项目路径'],models:['模型'],chats:['对话','对话 ID','项目','主会话记录',...kinds.map(s=>s+'总量'),...kinds.map(s=>s+'去缓存量'),'最近活动'],sessions:['会话','ID','项目','类型','归档','模型','最近活动','对话 ID']}[type]
+      const head={timeline:[],day:['日期'],projects:['项目路径'],models:['模型'],chats:['对话','对话 ID','项目','主会话记录',...kinds.map(s=>s+'总量'),...kinds.map(s=>s+'去缓存量'),'最近活动'],sessions:['会话','ID','项目','类型','归档','模型','最近活动','对话 ID']}[type]
+      if(a.bounds)head.unshift('起始时间','结束时间（不含）')
       const keys=['total','input','cache','fresh','output','reason','net','hit','active','count','peak']
       const rows=[[...head,...keys.map(k=>metrics[k]+(k==='hit'?' (%)':'')),'缓存写入','估算费用 (USD)','已定价 Token']]
-      const list=type==='day'?buckets(a,'day'):type===page?listRows(type):a[type]
+      const list=type==='timeline'?a.series:type==='day'?buckets(a,'day'):type===page?listRows(type):a[type]
       if(!list.length)throw Error('当前搜索没有匹配的记录')
       for(const g of list){
         const s=data.sessions[g.key]
-        const first=type==='day'?[g.key]:type==='models'?[data.models[g.key]]:type==='projects'?[data.projects[g.key].name]:
+        const first=type==='timeline'?[]:type==='day'?[g.key]:type==='models'?[data.models[g.key]]:type==='projects'?[data.projects[g.key].name]:
          type==='chats'?[groupName(g,type),data.chats[g.key].key,projectsOf(g,true),data.chats[g.key].resolved?'已关联':'未找到',...g.parts,...g.partsNet,when(g.end,true)]:
          [s.title,s.key,data.projects[s.project].name,kinds[s.kind],s.archived?'是':'否',[...g.models].map(i=>data.models[i]).join(' / '),when(g.end,true),pendingChats()?'':data.chats[s.chat].key]
+        if(a.bounds)first.unshift(stamp((g.bounds||a.bounds).start),stamp((g.bounds||a.bounds).end))
         rows.push([...first,...keys.map(k=>k==='hit'?+g.hit.toFixed(4):g[k]),g.writes,g.priced?+g.cost.toFixed(8):'',g.priced])
       }
       download(rows,$('#format').value,type)
@@ -770,7 +852,7 @@ function exportDialog(){
   const preview=()=>{
     const list=$('#dimension').value===page&&query.trim()?listRows(page):null
     const tokens=list?list.reduce((sum,g)=>sum+g.total,0):a.total.total
-    $('#export-total').textContent=spanLabel(a.from,a.to)+' · '+whole(tokens)+' Token'+(list?' · 匹配 '+whole(list.length)+' 条':'')
+    $('#export-total').textContent=scopeTime(a)+' · '+whole(tokens)+' Token'+(list?' · 匹配 '+whole(list.length)+' 条':'')
     dialog.querySelector('[type=submit]').disabled=list?.length===0
   }
   $('#dimension').onchange=preview
@@ -811,6 +893,11 @@ async function act(id,key){
       toast(prefs.private?'已隐藏会话标题、ID 与项目路径':'已关闭隐私模式')
       break
     case 'period':filters.range=key;resetPeriod();break
+    case 'meter-start':case 'meter-stop':return changeTimer(id.slice(6))
+    case 'live-range':switchLive(key);break
+    case 'live-measure':liveMeasure=key;render();break
+    case 'live-type':liveType=key;listPage=0;render();break
+    case 'live-point':openLiveGroup('point',+key);break
     case 'trace-point':tracePoint(+key);break
     case 'trace-neighbor':focusPoint(traceIndex+Number(key));render();break
     case 'trace-peak':{
@@ -852,15 +939,17 @@ async function act(id,key){
       render()
       break
     case 'recent':recentMode=key;render();break
-    case 'project':filters.project=data.projects[key].name;navigate('sessions');break
-    case 'model':filters.model=data.models[key];navigate('sessions');break
+    case 'project':case 'model':
+      if(page==='live')return openLiveGroup(id,+key)
+      filters[id]=id==='project'?data.projects[key].name:data.models[key]
+      navigate('sessions');break
     case 'day':Object.assign(filters,{range:'custom',from:key,to:key});step='auto';navigate('sessions');break
     case 'month':calendarMonth=key;render();break
     case 'sort':
       direction=sortKey===key?-direction:key==='name'?1:-1;sortKey=key;listPage=0
       {const x=$('.scroll').scrollLeft;render();$('.scroll').scrollLeft=x}
       break
-    case 'list-page':listPage=+key;render();$('.data-table').scrollIntoView();break
+    case 'list-page':listPage=+key;render();$(page==='live'?'.live-list':'.data-table').scrollIntoView();break
     case 'chat':chatDetail(+key);break
     case 'chat-role':chatDetail(openChat,key);break
     case 'chat-page':chatDetail(openChat,chatRole,+key);break
@@ -936,11 +1025,21 @@ document.addEventListener('change',e=>{
     case 'compare':compare=el.checked;render();break
     case 'trace-metric':traceMetric=v;listPage=0;render();break
     case 'trace-sort':traceSort=v;listPage=0;render();break
+    case 'live-sort':liveSort=v;listPage=0;render();break
+    case 'live-history':if(v)switchLive(v);else switchLive('m60');break
     case 'event-order':detail(detailId,0,v).catch(err=>toast(err.message));break
     case 'unit':case 'theme':case 'refresh':save({[el.id]:el.id==='refresh'?+v:v}).catch(err=>toast(err.message));break
   }
 })
 document.addEventListener('pointermove',e=>{if(e.target.id==='chart-hit')plotTip(0,e)})
+for(const name of ['pointerover','focusin','pointerout','focusout']){
+  document.addEventListener(name,e=>{
+    const col=e.target.closest('.live-column')
+    if(!col||col.disabled||!a?.bounds)return
+    $('#live-caption').textContent=name==='pointerover'||name==='focusin'?
+      pointText(a.series[+col.dataset.key],liveMeasure,whole):'点击柱形，查看该时段的会话'
+  })
+}
 function hideTip(){ $('#tip').hidden=true;if($('#marker'))$('#marker').hidden=true }
 document.addEventListener('pointerout',e=>{if(e.target.id==='chart-hit')hideTip()})
 document.addEventListener('focusin',e=>{if(e.target.id==='chart-hit')plotTip(+e.target.getAttribute('aria-valuenow')-1)})
@@ -959,11 +1058,14 @@ window.addEventListener('hashchange',()=>{
   const next=route()
   if(next!=='trace'){traceFocus=null;traceBase='';traceResult=null;traceTimeline=[]}
   else if(!traceFocus){traceMetric=traceMetrics.includes(metric)?metric:rankBy;traceSort='impact'}
+  if(next==='live'){liveSnapshot=null;liveWindow=String(activeTimer(timers)||liveWindow||'m60')}
   page=next;resetTable();nav();render();window.scrollTo(0,0)
+  if(page==='live')poll(polling)
 })
 window.addEventListener('scroll',hideTip,{passive:true})
 matchMedia('(prefers-color-scheme:dark)').addEventListener('change',applyTheme)
 dialog.addEventListener('close',()=>{if(!dialog.open){openChat=null;inspection=null;chatPage=0;chatRole='';dialog.replaceChildren()}})
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)poll()})
 init();resetTable();poll(true)
+setInterval(()=>{if($('#elapsed'))$('#elapsed').textContent=duration(Date.now()-activeTimer(timers))},1000)
 setInterval(()=>{if(!document.hidden||Date.now()-lastPoll>45000)poll(false)},2500)
