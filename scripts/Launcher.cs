@@ -7,7 +7,7 @@ using System.Windows.Forms;
 using System.Threading;
 [assembly: AssemblyTitle("Codex Meter")]
 [assembly: AssemblyDescription("Local Codex usage dashboard")]
-[assembly: AssemblyVersion("1.12.0.0")]
+[assembly: AssemblyVersion("1.13.0.0")]
 class Launcher {
     static bool Complete(string folder) {
         return File.Exists(Path.Combine(folder, "pythonw.exe")) &&

@@ -175,7 +175,7 @@ class OrbHost:
                         ready.set()
                         continue
                     if event == b"refresh":
-                        s.sync_queued = True
+                        s.queue_sync()
                     reply = None
                     command = re.fullmatch(rb"timer:(start|stop):(\d{1,14})", event)
                     if command:
@@ -203,7 +203,8 @@ class OrbHost:
                             recent = None
                             if key and key[1:] != revision[1:]:
                                 data = {}
-                    payload = dict(data, updated=st["updated"], busy=st["busy"] or s.sync_queued,
+                    queued = s.sync_queued
+                    payload = dict(data, updated=st["updated"], busy=st["busy"] or queued, queued=queued,
                                    budget=s.prefs.get("budget", 0),
                                    windows=recent.windows(now) if recent else None,
                                    meterStart=timer[0] if timer else 0, meterEnd=timer[1] if timer else 0,

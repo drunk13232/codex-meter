@@ -16,12 +16,47 @@ from activity import Measurements, activity
 from server import Dashboard
 
 
+def open_writer_refresh(build, data):
+    home=data/"live"
+    log=home/"sessions"/"active.jsonl"
+    log.parent.mkdir(parents=True)
+    log.write_bytes(b"{}\n")
+    at=datetime.now().astimezone().replace(hour=12,minute=0,second=0,microsecond=0)
+    with Dashboard(home,data,headless=True) as app, patch("orb.now_ms",return_value=int(at.timestamp()*1000)+1):
+        app.prefs["refresh"]=0
+        app.index.start(background=False)
+        with log.open("ab",buffering=0) as writer:
+            for i in range(4):
+                event=dict(type="token_usage_record",timestamp=at.isoformat(),
+                           payload=dict(response_id="response-"+str(i),usage=dict(input_tokens=100,output_tokens=20)))
+                writer.write((json.dumps(event)+"\n").encode())
+            child=app.orb.child=subprocess.Popen([str(build/"OrbTests.exe"),"--refresh-test"],
+                creationflags=subprocess.CREATE_NO_WINDOW,env=dict(os.environ,METER_DATA=str(data)),
+                stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+            worker=threading.Thread(target=app.orb._serve,args=(child,"f"*32,threading.Event(),{}),daemon=True)
+            worker.start()
+            try:
+                until=time.monotonic()+12
+                while child.poll() is None and time.monotonic()<until:
+                    app.service_actions()
+                    time.sleep(.05)
+                assert child.wait(timeout=1)==0,child.stderr.read().decode(errors="replace")
+                assert app.index.status["changed"]==1 and not app.restarting.is_set()
+            finally:
+                app.orb.close()
+                worker.join(timeout=5)
+                child.stderr.close()
+            assert not worker.is_alive()
+        print("PASS - compact refresh button -> manual scan of open writer -> 480 in both native metrics")
+
+
 def main():
     build = (ROOT/"build").resolve()
     assert build.parent == ROOT and (build/"OrbTests.exe").is_file()
     with tempfile.TemporaryDirectory(dir=build,prefix="orb-bridge-") as tmp:
         data=Path(tmp)
         assert data.resolve().parent == build
+        open_writer_refresh(build,data/"manual")
         home=data/"example"
         logs=home/"sessions"
         logs.mkdir(parents=True)

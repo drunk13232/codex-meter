@@ -73,7 +73,14 @@ def discover(root):
                             stack.append(d.path)
                         elif d.name.endswith((".jsonl", ".jsonl.zst")) and d.is_file(follow_symlinks=False):
                             f = Path(d.path)
-                            stat = d.stat()
+                            # NTFS directory listings can keep the old size for the lifetime
+                            # of a writer. Stat the file itself before deciding it is unchanged.
+                            try:
+                                stat = (os.stat(d.path, follow_symlinks=False) if os.name == "nt"
+                                        else d.stat(follow_symlinks=False))
+                            except OSError as exc:
+                                failures.append(type(exc).__name__)
+                                continue
                             key = log_key(f)
                             item = (f, stat.st_size, stat.st_mtime_ns)
                             if key in found:
@@ -168,7 +175,7 @@ class Index:
         existing = {r["name"]:r for r in c.execute(
             "SELECT fid,name,path,size,mtime,count,error FROM files")}
         if failures:
-            self.status["error"] = "部分目录无法读取，已保留上次索引。"
+            self.status["error"] = "部分目录或日志无法读取，已保留上次索引。"
         if not found and not (self.root / "sessions").is_dir():
             self.status["error"] = "未找到 Codex 会话目录，请检查 CODEX_HOME。"
         todo = {}

@@ -115,7 +115,8 @@ async function main(){
    assert.match(await el('#view').innerText(),/右键选择“返回主界面”/)
    assert.match(await el('#view').innerText(),/双环.*额度预算/)
    assert.match(await el('#view').innerText(),/实时走势.*显示到球面/)
-   assert.match(await el('#view').innerText(),/v1\.12\.0/)
+   assert.match(await el('#view').innerText(),/精简.*用量或额度/)
+   assert.match(await el('#view').innerText(),/v1\.13\.0/)
    await showOrb('#view '+a('orb'))
    await click('#view '+a('orb'))
    await ready('.actions .orb:not(.active):not(:disabled)')
@@ -879,6 +880,24 @@ async function main(){
  const current=await remoteTimer('start',0)
  await ready(a('meter-stop'))
  assert.equal(await el('#live-history').inputValue(),String(current[0]))
+ // A writer may keep the session file open for hours. Each manual refresh
+ // must reach the original live view without a restart, reload or close.
+ const writer=fs.openSync(path.join(home,'sessions','demo-0-task-1.jsonl'),'a')
+ const instanceBeforeRefresh=(await api('status')).instance
+ try{
+   for(let i=1;i<=4;i++){
+     fs.writeSync(writer,JSON.stringify({type:'token_usage_record',timestamp:new Date().toISOString(),
+       payload:{thread_id:'demo-0-task-1',response_id:'open-writer-'+i,model:'gpt-5.4',
+                usage:{input_tokens:100,cached_input_tokens:20,output_tokens:20,total_tokens:120}}})+'\n')
+     await click(a('sync'))
+     await page.waitForFunction(n=>document.querySelector('.live-stats .number')?.title===String(n),120*i)
+     assert.equal((await api('status')).instance,instanceBeforeRefresh)
+   }
+   await click(a('sync'));await pause(900)
+   assert.equal(await liveNumber(),480)
+   assert.equal(await page.locator('.actions .orb:not([hidden])').count(),1)
+   console.log('Open writer PASS · 120, 240, 360, 480 and repeated 480 in one live view')
+ }finally{fs.closeSync(writer)}
  await remoteTimer('stop',current[0])
  await ready(a('meter-start'))
  assert.equal(await el('#live-history').inputValue(),String(current[0]))

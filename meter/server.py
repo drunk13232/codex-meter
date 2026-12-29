@@ -83,10 +83,23 @@ class Dashboard(ThreadingHTTPServer):
         self.host = "127.0.0.1:%d" % self.server_port
         self.url = "http://"+self.host+"/#"+self.secret
 
+    def queue_sync(self):
+        with self.writes:
+            self.sync_queued = True
+
     def sync(self, full=False):
         with self.writes:
-            if not self.restarting.is_set() and self.index.start(full):
-                self.last_sync = time.monotonic()
+            if self.restarting.is_set():
+                return False
+            # Merge any number of clicks during a scan into a single follow-up.
+            # Rebuilds are explicit and never deferred.
+            if not self.index.start(full):
+                if not full:
+                    self.sync_queued = True
+                return False
+            self.sync_queued = False
+            self.last_sync = time.monotonic()
+            return True
 
     def request_restart(self, instance):
         # A delayed click from a second window must not restart the successor.
@@ -109,10 +122,7 @@ class Dashboard(ThreadingHTTPServer):
             record = self.timers.change(action, running, now_ms(), ref, start, prior)
             entries = self.timers.entries
         if action == "stop":
-            if self.index.status["busy"]:
-                self.sync_queued = True
-            else:
-                self.sync()
+            self.sync()
         return dict(record=record, timers=entries)
 
     def service_actions(self):
@@ -128,7 +138,6 @@ class Dashboard(ThreadingHTTPServer):
             return
         interval = self.prefs["refresh"]
         if (self.sync_queued or interval and now-self.last_sync>=interval) and not self.index.status["busy"]:
-            self.sync_queued = False
             self.sync()
 
     def server_close(self):
@@ -230,8 +239,10 @@ class Handler(BaseHTTPRequestHandler):
                         s.prefs = store_prefs(s.data,body)
                     return self.send(s.prefs)
                 if url.path == "/api/sync":
-                    s.sync(body.get("full") is True)
-                    return self.send(s.index.status.copy())
+                    full = body.get("full") is True
+                    if not s.sync(full) and full:
+                        return self.send({"error":"请等当前更新完成后再重建索引。"},409)
+                    return self.send(dict(**s.index.status,queued=s.sync_queued))
                 if url.path == "/api/timer":
                     try:
                         result = s.measure(body.get("action"),body.get("running"),body.get("ref",""),

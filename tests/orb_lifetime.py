@@ -24,8 +24,10 @@ def main():
         home = data / "demo"
         logs = home / "sessions"
         logs.mkdir(parents=True)
+        current=logs/"abc.jsonl"
+        current.write_bytes(b"{}\n")
         (data/"settings.json").write_text('{"refresh":5}', encoding="ascii")
-        dock = dict(metric=4,chart=3,shape=0,edge=1,opacity=1,remaining=True,x=900,y=100)
+        dock = dict(metric=6,chart=3,compact=True,shape=0,edge=1,opacity=1,remaining=True,x=900,y=100)
         (data/"orb.json").write_text(json.dumps(dock), encoding="ascii")
         child = subprocess.Popen([str(exe), "--headless"], cwd=root,
             env=dict(os.environ, METER_DATA=tmp, CODEX_HOME=str(home)),
@@ -84,17 +86,36 @@ def main():
             row = dict(type="token_usage_record",timestamp=datetime.now().astimezone().isoformat(),
                        payload=dict(response_id="r1",model="demo",thread_id="abc",
                                     usage=amount,thread_token_usage=amount))
-            (logs/"abc.jsonl").write_text(json.dumps(row)+"\n",encoding="ascii")
-            time.sleep(32)  # The headless server normally stops after 30 seconds.
-            assert child.poll() is None and api("status")["orb"]["active"]
-            assert sum(r[7] for r in api("data")["rows"])==130
+            # Keep a single logging handle open through both kinds of refresh.
+            with current.open("ab",buffering=0) as writer:
+                writer.write((json.dumps(row)+"\n").encode())
+                time.sleep(32)  # The headless server normally stops after 30 seconds.
+                assert child.poll() is None and api("status")["orb"]["active"]
+                assert sum(r[7] for r in api("data")["rows"])==130
+                api("settings",**dict(original["prefs"],refresh=0))
+                row["payload"]["response_id"]="r2"
+                row["payload"]["thread_token_usage"]=dict(total_tokens=260)
+                row["timestamp"]=datetime.now().astimezone().isoformat()
+                writer.write((json.dumps(row)+"\n").encode())
+                for _ in range(2):
+                    api("sync",full=False)
+                    until=time.monotonic()+10
+                    while time.monotonic()<until:
+                        check=api("status")
+                        if not check["busy"] and not check["queued"]:
+                            break
+                        time.sleep(.05)
+                    assert not check["busy"] and not check["queued"]
+                    assert check["instance"]==instance and check["orb"]["active"]
+                    assert sum(r[7] for r in api("data")["rows"])==260
+                assert check["changed"]==0
             assert api("status")["timers"][0]==[started,0]
             stopped=api("timer",action="stop",running=started)["record"]
             assert stopped[0]==started and stopped[1]>started
             time.sleep(2.5)
             assert api("status")["orb"]["active"]
             assert api("status")["timers"][0]==stopped
-            print("PASS - orb kept service alive and picked up 130 new tokens",flush=True)
+            print("PASS - orb kept service alive, open writer automatic 130 then manual 260 twice, same service",flush=True)
         finally:
             if child.poll() is None:
                 api("orb",action="close")

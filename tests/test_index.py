@@ -213,7 +213,9 @@ class TestIndex(unittest.TestCase):
     def test_orb_updates_without_dashboard_clients(self):
         self.f.write_bytes(self.meta+self.ctx+record("first",usage(100,20),usage(100,20)))
         self.scan()
-        service=SimpleNamespace(index=self.index,prefs=dict(refresh=0,unit="compact"),sync_queued=False,timer_state=lambda:((),False))
+        service=self.enterContext(Dashboard(self.home,self.index.db.parent,headless=True))
+        service.index=self.index
+        service.prefs["refresh"]=0
         host=OrbHost(service,self.fail,headless=True)
         child=host.child=MagicMock()
         def commands():
@@ -362,6 +364,39 @@ class TestIndex(unittest.TestCase):
             values=tuple(c.execute("select count(*),coalesce(sum(total),0) from events").fetchone())
             self.assertEqual(values, (sum(r[9] for r in self.data['rows']),sum(r[7] for r in self.data['rows'])))
         return values
+
+    def test_unclosed_writer_flows_into_dashboard_and_orb(self):
+        # Do not open, stat or close the growing file between writes and scans.
+        # On NTFS that could refresh directory metadata and hide the regression.
+        self.f.write_bytes(self.meta + self.ctx)
+        self.assertEqual(self.scan(), (0,0))
+        with self.f.open("ab",buffering=0) as writer:
+            for i in range(1,5):
+                row=record(str(i),usage(100,20,20),usage(100*i,20*i,20*i),sec=i)
+                writer.write(row[:80])
+                self.assertEqual(self.scan(), (i-1,120*(i-1)))
+                writer.write(row[80:])
+                self.assertEqual(self.scan(), (i,120*i))
+                window=RecentUsage(int(NOW.timestamp()*1000)+5000)
+                card=snapshot(self.index,NOW.date(),window)
+                self.assertEqual(card["today"],i*120)
+                self.assertEqual(sum(window.windows(window.since)[0]["bars"]),i*120)
+                self.assertEqual(self.scan(), (i,120*i))
+                self.assertEqual(self.index.status["changed"],0)
+        self.assertEqual(self.scan(), (4,480))
+
+    def test_busy_manual_refresh_runs_once_after_scan(self):
+        with Dashboard(self.home,self.index.db.parent,headless=True) as service:
+            service.prefs["refresh"]=0
+            with patch.object(service.index,"start",side_effect=[False,False,True]) as start:
+                service.sync()
+                service.sync()
+                self.assertTrue(service.sync_queued)
+                service.service_actions()
+                self.assertFalse(service.sync_queued)
+                service.service_actions()
+                self.assertEqual(start.call_count,3)
+
     def test_live_inclusive_start_exclusive_end(self):
         self.f.write_bytes(self.meta + self.ctx + b"".join(
             record(str(i),usage(10,3,2),usage(10*(i+1),3*(i+1),2*(i+1)),sec,model)
