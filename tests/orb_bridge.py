@@ -37,6 +37,7 @@ def main():
             app.index.start(background=False)
             assert not app.index.status["error"]
             app.prefs["refresh"]=0
+            app.prefs["budget"]=12500000000
             child=subprocess.Popen([str(build/"OrbTests.exe"),"--pipe-test"],
                 creationflags=subprocess.CREATE_NO_WINDOW,env=dict(os.environ,METER_DATA=tmp),
                 stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)

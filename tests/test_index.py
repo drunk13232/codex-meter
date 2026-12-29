@@ -120,6 +120,26 @@ class TestIndex(unittest.TestCase):
         self.assertEqual([r["trend"][-1] for r in frames],[100,0,0])
         self.assertEqual([sum(r["trend"]) for r in frames],[100,100,0])
 
+    def test_orb_budget_changes_without_reindex(self):
+        self.f.write_bytes(self.meta+self.ctx+record("first",usage(100,20),usage(100,20)))
+        self.scan()
+        service=SimpleNamespace(index=self.index,prefs=dict(refresh=0,unit="compact"),sync_queued=False,timer_state=lambda:((),False))
+        host=OrbHost(service,self.fail,headless=True)
+        child=host.child=MagicMock()
+        def commands():
+            yield b"init"
+            for limit in (9*10**15,9*10**15,80,0):
+                service.prefs["budget"]=limit
+                yield b"tick"
+        child.stdout.__iter__.side_effect=commands
+        with patch("orb.now_ms",return_value=int(NOW.timestamp()*1000)+2500), \
+             patch("orb.snapshot",wraps=snapshot) as read:
+            host._serve(child,"a"*32,Event(),{})
+            self.assertEqual(read.call_count,1)
+        frames=[json.loads(call.args[0]) for call in child.stdin.write.call_args_list]
+        self.assertEqual([r["budget"] for r in frames],[0,9*10**15,80,0])
+        self.assertTrue(all(r["month"]==100 and "prefs" not in r for r in frames))
+
     def test_orb_updates_without_dashboard_clients(self):
         self.f.write_bytes(self.meta+self.ctx+record("first",usage(100,20),usage(100,20)))
         self.scan()

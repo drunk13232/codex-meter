@@ -14,7 +14,7 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("Codex Meter · 悬浮球")]
-[assembly: System.Reflection.AssemblyVersion("1.9.1.0")]
+[assembly: System.Reflection.AssemblyVersion("1.10.0.0")]
 
 sealed class DayDetail {
     public long fresh { get; set; }
@@ -32,6 +32,7 @@ sealed class Stats {
     public DayDetail dayDetail { get; set; }
     public long net { get; set; }
     public long month { get; set; }
+    public long budget { get; set; }
     public long[] trend { get; set; }
     public long meterStart { get; set; }
     public long meterEnd { get; set; }
@@ -82,6 +83,19 @@ sealed class Stats {
         return reset > 0 && reset <= now ? null : (week ? weekUsed : shortUsed);
     }
 
+    public double? BudgetUsed {
+        get { return budget>0 && Amount(2).HasValue && !failed ? (double?) (100.0*month/budget) : null; }
+    }
+
+    public string BudgetBalance {
+        get {
+            if (budget<=0) return "未设置预算";
+            if (!BudgetUsed.HasValue) return "等待完整数据";
+            if (month==budget) return "预算已用完";
+            return (month>budget ? "超出 " : "剩余 ")+Math.Abs(budget-month).ToString("N0",CultureInfo.InvariantCulture);
+        }
+    }
+
     public string Status {
         get {
             if (failed) return "数据可能不完整";
@@ -98,13 +112,15 @@ sealed class Stats {
 sealed class Options {
     public int? x, y;
     public int size = 1, metric = 0;
-    public int shape = 0, edge = 0, opacity = 0;
+    public int shape = 0, edge = 0, opacity = 0, zoom = 0;
     public bool pinned = true;
     public bool remaining = false;
     public bool follow = true;
 
     [ScriptIgnore]
     public bool Strip { get { return shape==2 || (shape==0 && edge!=0); } }
+    [ScriptIgnore]
+    public float CardScale { get { return zoom==2 ? 1.30f : zoom==1 ? 1.15f : 1f; } }
     public byte Alpha(bool active) {
         return (byte)(active || opacity==0 ? 255 : opacity==1 ? 191 : 128);
     }
@@ -123,6 +139,7 @@ sealed class Options {
                 if (o.shape<0 || o.shape>2) o.shape=0;
                 if (o.edge < -1 || o.edge>1) o.edge=0;
                 if (o.opacity<0 || o.opacity>2) o.opacity=0;
+                if (o.zoom<0 || o.zoom>2) o.zoom=0;
                 return o;
             }
         } catch (Exception) { /* Unreadable preferences must not block the dashboard. */ }
@@ -142,36 +159,65 @@ sealed class Options {
 }
 
 // Both live mode and the rendering checks use this same transparent artwork.
-enum CardAction { None, Meter, Refresh, Details, Collapse }
+enum CardAction { None, Meter, Refresh, Collapse, Overview, Details, Quotas, FlipQuota }
 
 sealed class CardState {
-    public bool details, waiting;
+    public const int HeaderHeight=46, ContentOffset=39;
+    public CardAction tab=CardAction.Overview;
+    public bool waiting;
     public string notice;
     public CardAction hot;
     public int bar=-1;
 
     // A single set of design coordinates drives both drawing and hit testing.
     public static readonly Rectangle[] Buttons = {
-        Rectangle.Empty, new Rectangle(191,316,86,30), new Rectangle(14,365,70,29),
-        new Rectangle(91,365,95,29), new Rectangle(193,365,93,29)
+        Rectangle.Empty, new Rectangle(191,316+ContentOffset,86,30),
+        new Rectangle(172,13,51,28), new Rectangle(229,13,57,28),
+        new Rectangle(16,50,86,27), new Rectangle(105,50,89,27), new Rectangle(197,50,87,27),
+        new Rectangle(184,46+ContentOffset,100,27)
     };
     public static Point Local(Rectangle card, Point p) {
         if (!card.Contains(p)) return new Point(-1,-1);
         return new Point((p.X-card.X)*OrbArt.CardW/card.Width,(p.Y-card.Y)*OrbArt.CardH/card.Height);
     }
-    public static CardAction Hit(Point p) {
-        for (int i=1;i<Buttons.Length;i++) if (Buttons[i].Contains(p)) return (CardAction)i;
+    public CardAction Hit(Point p) {
+        for (int i=1;i<Buttons.Length;i++) {
+            if ((CardAction)i==CardAction.FlipQuota && tab!=CardAction.Quotas) continue;
+            if (Buttons[i].Contains(p)) return (CardAction)i;
+        }
         return CardAction.None;
     }
-    public static int Bucket(Point p) {
-        return p.Y>=91 && p.Y<123 && p.X>=25 && p.X<277 ? (p.X-25)/21 : -1;
+    public static bool CanDrag(Point p, CardAction action) {
+        return p.Y<HeaderHeight && action==CardAction.None;
     }
+    public int Bucket(Point p) {
+        int y=p.Y-ContentOffset;
+        return tab==CardAction.Overview && y>=91 && y<123 && p.X>=25 && p.X<277 ? (p.X-25)/21 : -1;
+    }
+}
+
+struct Rings {
+    public readonly double? outer, inner;
+    public readonly bool outerWeek, showWeek, hasQuota;
+    public bool Dual { get { return inner.HasValue; } }
+
+    public Rings(Stats s, long now) {
+        double? shortUsed=s.Quota(false,now), weekUsed=s.Quota(true,now);
+        outerWeek=!shortUsed.HasValue && weekUsed.HasValue;
+        hasQuota=shortUsed.HasValue || weekUsed.HasValue;
+        outer=shortUsed ?? weekUsed ?? s.hit;
+        inner=shortUsed.HasValue ? weekUsed : null;
+        // On the narrow strip show the tightest window, even in remaining mode.
+        showWeek=outerWeek || weekUsed>shortUsed;
+    }
+    public double? Primary { get { return showWeek && Dual ? inner : outer; } }
 }
 
 static class OrbArt {
     public const int Side = 120, StripH = 50, CardW = 300, CardH = 409;
     public static readonly string[] Labels = {"今日 Token","今日去缓存","本月 Token","近 5 分钟","近 1 小时"};
     static readonly Color White = Color.White, Mint = Color.FromArgb(103, 244, 211);
+    static readonly Color Lilac = Color.FromArgb(182, 179, 255), Blue = Color.FromArgb(149, 154, 255);
     static readonly Color Muted = Color.FromArgb(177, 189, 218), Amber = Color.FromArgb(255, 191, 114);
     static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
 
@@ -183,8 +229,13 @@ static class OrbArt {
         return v.ToString(i == 0 ? "0" : v < 10 ? "0.##" : "0.#", Inv) + suffix[i];
     }
 
-    static string Percent(double? used) {
-        return used.HasValue ? used.Value.ToString("0.#", Inv) + "%" : "—";
+    internal static string Percent(double? used) {
+        // Rounding must not turn a nearly full window into an exhausted one.
+        if (!used.HasValue) return "—";
+        if (used>0 && used<0.05) return "<0.1%";
+        if (used>=99.95 && used<100) return ">99.9%";
+        if (used>100 && used<100.05) return ">100%";
+        return used.Value.ToString("0.#", Inv) + "%";
     }
 
     static void Text(Graphics g, string text, float x, float y, float w, float size, Color color,
@@ -236,33 +287,39 @@ static class OrbArt {
         return Math.Max(0,100-used.Value);
     }
 
+    static Color QuotaColor(double? used, bool week) {
+        return used>=85 ? Amber : week ? Lilac : Mint;
+    }
+
     static void Face(Graphics g, Stats s, Options o, long now, bool strip) {
-        var shortUsed=s.Quota(false,now);
-        var used=shortUsed ?? s.Quota(true,now);
-        var ratio=PercentShown(used,o.remaining) ?? s.hit;
-        Color accent=s.failed || used>=85 ? Amber : Mint;
+        var rings=new Rings(s,now);
+        bool invert=rings.hasQuota && o.remaining;
+        double? outer=PercentShown(rings.outer,invert), inner=PercentShown(rings.inner,invert);
+        Color first=s.failed ? Amber : rings.hasQuota ? QuotaColor(rings.outer,rings.outerWeek) : Mint;
+        Color second=QuotaColor(rings.inner,true);
+        Color primary=rings.showWeek && rings.Dual ? second : first;
+        double? highlighted=PercentShown(rings.Primary,invert);
         bool live=o.follow && s.Running;
         var amount=live ? s.meterTotal : s.Amount(o.metric);
         string elapsed=live ? (s.meterFocused?"对话 ":"计量 ")+s.Elapsed(now) : "";
         bool cn=s.unit=="cn";
         string value=amount.HasValue ? Compact(amount.Value,cn) : "—";
-        string window=shortUsed.HasValue ? "5h" : "7d";
-        string hint=used.HasValue ? window+(o.remaining?" 剩余 ":" 已用 ")+Percent(ratio)
-                     : s.hit.HasValue ? "命中 "+Percent(s.hit) : "暂无额度";
-        if (s.failed) hint="检查数据源";
-        else if (s.busy && s.updated==0) hint="更新中…";
-        Color top=Color.FromArgb(76,82,198),bottom=Color.FromArgb(19,25,61);
+        string window=rings.showWeek ? "7d" : "5h", mode=o.remaining?"剩余":"已用";
+        string issue=s.failed ? "检查数据源" : s.busy && s.updated==0 ? "更新中…" : null;
+        Color top=Color.FromArgb(71,78,183),bottom=Color.FromArgb(16,23,56);
         if (strip) {
             for (int i=0; i<3; i++) Round(g,Color.FromArgb(25,8,16,45),i,2+i,120-i*2,48-i*2,24-i);
             Round(g,Color.FromArgb(31,40,79),2,2,116,44,22);
             using (var bg=new LinearGradientBrush(new Rectangle(6,6,38,38),top,bottom,55f))
                 g.FillEllipse(bg,6,6,38,38);
-            Ring(g,new RectangleF(9,9,32,32),2.6f,accent,ratio);
-            string key=used.HasValue ? window+(o.remaining?"剩余":"已用") : s.hit.HasValue ? "命中" : "";
+            Ring(g,new RectangleF(7,7,36,36),2.4f,first,outer);
+            if (rings.Dual && issue==null) Ring(g,new RectangleF(10.5f,10.5f,29,29),2,second,inner);
+            string key=rings.hasQuota ? window+mode : s.hit.HasValue ? "命中" : "";
             string name=new [] {"今日","去缓存","本月","5分钟","1小时"}[o.metric];
-            string title=name+(key.Length==0 ? "" : " · "+key);
-            Text(g,s.failed ? "!" : Percent(ratio),12,25,26,11,accent,true,StringAlignment.Center,true);
-            Text(g,live?elapsed:title,45,15,64,10.5f,live?Mint:Muted);
+            string title=(live ? s.Elapsed(now) : name)+(key.Length==0 ? "" : " · "+key);
+            Text(g,issue!=null ? "!" : Percent(highlighted),12.5f,25,25,11,
+                 issue!=null ? Amber : primary,true,StringAlignment.Center,true);
+            Text(g,issue ?? title,45,15,65,10.5f,issue!=null ? Amber : live?Mint:Muted);
             Text(g,value,44,31,66,17.5f,White,true,StringAlignment.Center,!cn);
             return;
         }
@@ -272,10 +329,19 @@ static class OrbArt {
         var face=new Rectangle(5,5,110,110);
         using (var bg=new LinearGradientBrush(face,top,bottom,65f)) g.FillEllipse(bg,face);
         using (var rim=new Pen(Color.FromArgb(100,White),1)) g.DrawEllipse(rim,face);
-        Ring(g,new RectangleF(11,11,98,98),4,accent,ratio);
-        Text(g,live?elapsed:Labels[o.metric],23,35,74,12,live?Mint:Color.FromArgb(222,228,255));
-        Text(g,value,17,57,86,25,White,true,StringAlignment.Center,!cn);
-        Text(g,hint,22,82,76,11.5f,accent,true);
+        Ring(g,new RectangleF(10,10,100,100),4,first,outer);
+        bool dual=rings.Dual && issue==null, twoRows=dual && o.size!=0;
+        if (dual) Ring(g,new RectangleF(16,16,88,88),3,second,inner);
+        Text(g,live?elapsed:Labels[o.metric],26,twoRows?34:35,68,12,live?Mint:Color.FromArgb(222,228,255));
+        Text(g,value,dual?21:18,twoRows?53:57,dual?78:84,twoRows?23:25,White,true,StringAlignment.Center,!cn);
+        if (twoRows) {
+            Text(g,"5h "+mode+" "+Percent(outer),22,72,76,11.5f,first,true);
+            Text(g,"7d "+mode+" "+Percent(inner),29,85,62,11.5f,second,true);
+        } else {
+            string hint=rings.hasQuota ? window+" "+mode+" "+Percent(highlighted)
+                     : s.hit.HasValue ? "命中 "+Percent(s.hit) : "暂无额度";
+            Text(g,issue ?? hint,dual?26:22,dual?79:82,dual?68:76,dual?12:11.5f,issue!=null?first:primary,true);
+        }
     }
 
     public static string Reset(long reset, long now) {
@@ -294,7 +360,7 @@ static class OrbArt {
         var used=s.Quota(week,now);
         var value=PercentShown(used,remaining);
         long reset=week ? s.weekReset : s.shortReset;
-        Color accent=used>=85 ? Amber : Mint;
+        Color accent=QuotaColor(used,week);
         Text(g,week?"7 天":"5 小时",x,266,52,12,Muted,false,StringAlignment.Near);
         Text(g,Percent(value),x+54,266,66,15,value.HasValue ? accent : Muted,true,StringAlignment.Far,true);
         Round(g,Color.FromArgb(55,66,97),x,278,120,4,2);
@@ -345,7 +411,8 @@ static class OrbArt {
     }
 
     static void Controls(Graphics g, Stats s, long now, bool saved, CardState ui) {
-        Round(g,Color.FromArgb(36,47,83),14,305,272,52,10);
+        const int shift=CardState.ContentOffset;
+        Round(g,Color.FromArgb(36,47,83),14,305+shift,272,52,10);
         Color baseColor=Color.FromArgb(43,55,93);
         string scope=s.meterFocused?"锁定对话":"全部项目";
         string top=s.meterStart>0 ? (s.Running?"计量中":"上次计量")+" · "+scope+" · "+s.Elapsed(now) : "任务计量";
@@ -355,25 +422,39 @@ static class OrbArt {
         if (s.meterIssue) value="请在面板检查计量记录";
         if (!saved) top="位置或偏好未能保存";
         if (ui.notice!=null) top=ui.notice;
-        Text(g,top,24,320,160,11.5f,ui.notice!=null || !saved ? Amber : s.Running?Mint:Muted,false,StringAlignment.Near);
-        Text(g,value,24,340,160,14,White,true,StringAlignment.Near);
+        Text(g,top,24,320+shift,160,11.5f,ui.notice!=null || !saved ? Amber : s.Running?Mint:Muted,false,StringAlignment.Near);
+        Text(g,value,24,340+shift,160,14,White,true,StringAlignment.Near);
         bool disabled=ui.waiting || s.meterIssue;
         Button(g,ui,CardAction.Meter,ui.waiting?"处理中…":s.meterIssue?"计量不可用":s.Running?"结束计量":"开始计量",
                disabled?baseColor:s.Running?Color.FromArgb(110,57,77):Color.FromArgb(89,96,218),
                disabled?Muted:s.Running?Color.FromArgb(255,207,211):White);
-        Button(g,ui,CardAction.Refresh,s.busy?"更新中":"刷新",baseColor,Muted);
-        Button(g,ui,CardAction.Details,ui.details?"用量总览":"今日明细",Color.FromArgb(31,81,89),Mint);
-        Button(g,ui,CardAction.Collapse,"收起小窗",baseColor,White);
+        Button(g,ui,CardAction.Refresh,s.busy?"更新中":"刷新",baseColor,s.busy?Muted:White);
+        Button(g,ui,CardAction.Collapse,"收起",baseColor,White);
+    }
+
+    static void Tab(Graphics g, CardState ui, CardAction action, string title) {
+        bool selected=ui.tab==action;
+        Button(g,ui,action,title,selected ? Color.FromArgb(35,83,92) : Color.Transparent,selected ? Mint : Muted);
     }
 
     static void Card(Graphics g, Stats s, Options o, long now, bool saved, CardState ui) {
         for (int i=0; i<5; i++) Round(g,Color.FromArgb(12,8,11,35),i,2+i,CardW-2*i,CardH-2-2*i,19-i);
         Round(g,Color.FromArgb(24,32,59),5,4,CardW-10,CardH-10,15);
-        Round(g,s.failed ? Amber : s.busy ? Color.CornflowerBlue : Mint,21,22,7,7,4);
-        Text(g,"Codex Meter",36,25,112,15,White,true,StringAlignment.Near,true);
-        Text(g,s.Status,150,26,128,11.5f,s.failed ? Amber : Muted,false,StringAlignment.Far);
-        if (ui.details) Detail(g,s);
+        Round(g,s.failed ? Amber : s.busy ? Color.CornflowerBlue : Mint,19,15,7,7,4);
+        Text(g,"Codex Meter",33,18,130,14,White,true,StringAlignment.Near,true);
+        Text(g,s.Status,33,36,132,11,s.failed ? Amber : Muted,false,StringAlignment.Near);
+        Round(g,Color.FromArgb(14,22,46),14,48,272,31,10);
+        Tab(g,ui,CardAction.Overview,"用量总览");
+        Tab(g,ui,CardAction.Details,"今日明细");
+        Tab(g,ui,CardAction.Quotas,"额度预算");
+        var state=g.Save();
+        g.TranslateTransform(0,CardState.ContentOffset);
+        if (ui.tab==CardAction.Details) Detail(g,s);
+        else if (ui.tab==CardAction.Quotas) Quotas(g,s,o,now);
         else Overview(g,s,o,now,ui);
+        g.Restore(state);
+        if (ui.tab==CardAction.Quotas)
+            Button(g,ui,CardAction.FlipQuota,o.remaining?"切换为已用":"切换为剩余",Color.FromArgb(43,55,93),White);
         Controls(g,s,now,saved,ui);
     }
 
@@ -391,6 +472,43 @@ static class OrbArt {
         Quota(g,158,s,true,o.remaining,now);
     }
 
+    static void Quotas(Graphics g, Stats s, Options o, long now) {
+        string stamp=s.limitAt>0 ? Stats.Clock(s.limitAt/1000,"MM/dd HH:mm")+" 快照" : "暂无额度快照";
+        Text(g,stamp,21,59,158,12,Muted,false,StringAlignment.Near);
+        for (int i=0;i<2;i++) {
+            int y=101+i*59;
+            bool week=i==1;
+            double? used=s.Quota(week,now), pct=PercentShown(used,o.remaining);
+            long reset=week ? s.weekReset : s.shortReset;
+            Color ink=used.HasValue ? QuotaColor(used,week) : Muted;
+            Ring(g,new RectangleF(22,y-18,36,36),3.5f,ink,pct);
+            Text(g,week?"7d":"5h",24,y,32,13,ink,true,StringAlignment.Center,true);
+            string label=week ? "7 天额度" : "5 小时额度";
+            Text(g,label,72,y-9,92,13,White,true,StringAlignment.Near);
+            if (pct.HasValue) Text(g,o.remaining?"剩余":"已用",164,y-9,34,11.5f,Muted,false,StringAlignment.Far);
+            Text(g,Percent(pct),201,y-10,77,19,ink,true,StringAlignment.Far,true);
+            string wait=!pct.HasValue && reset==0 ? "该时段暂无快照" : Reset(reset,now);
+            if (reset>now) wait+="重置";
+            Text(g,wait,72,y+13,206,12,Muted,false,StringAlignment.Near);
+        }
+        Round(g,Color.FromArgb(61,72,101),72,131,206,1,0.5f);
+        Round(g,Color.FromArgb(38,49,88),14,195,272,102,12);
+        Text(g,"本月 Token 预算",25,212,124,12,Muted,false,StringAlignment.Near);
+        double? ratio=s.BudgetUsed;
+        Color accent=ratio>=80 ? Amber : Mint;
+        if (ratio.HasValue) {
+            Text(g,"已用 "+Percent(ratio),150,212,125,12.5f,accent,true,StringAlignment.Far);
+            Round(g,Color.FromArgb(65,78,118),25,256,250,6,3);
+            if (ratio>0) Round(g,accent,25,256,(float)Math.Min(250,ratio.Value*2.5),6,3);
+        }
+        Text(g,s.BudgetBalance,25,236,250,18,ratio>=100 ? Amber : White,true,StringAlignment.Near);
+        string detail="可在主界面「额度与费用」设置";
+        if (s.budget>0)
+            detail=(ratio.HasValue ? "已用 "+Exact(s,2)+" / " : "预算上限 ")+s.budget.ToString("N0",Inv);
+        else if (!s.failed) Text(g,"本月已用 "+Exact(s,2),25,258,250,12,White,false,StringAlignment.Near);
+        Text(g,detail,25,279,250,12,Muted,false,StringAlignment.Near);
+    }
+
     static void Detail(Graphics g, Stats s) {
         var d=s.dayDetail;
         if (d==null) {
@@ -401,7 +519,7 @@ static class OrbArt {
         Text(g,"今日总 Token",25,60,120,12,Muted,false,StringAlignment.Near);
         Text(g,d.count.ToString("N0",Inv)+" 条记录",145,60,130,11.5f,Muted,false,StringAlignment.Far);
         Text(g,Exact(s,0),25,82,250,22,White,true,StringAlignment.Near,true);
-        Color[] palette={Color.FromArgb(143,152,255),Mint,Amber};
+        Color[] palette={Blue,Mint,Amber};
         string[] labels={"未缓存输入","缓存输入","输出","其中推理输出","活跃会话","单次峰值","最近一条用量"};
         long[] values={d.fresh,d.cached,d.output,d.reasoning,d.sessions,d.peak};
         double parts=(double)d.fresh+d.cached+d.output;
@@ -696,7 +814,7 @@ sealed class OrbForm : Form {
         Size size=options.Footprint(lastScale);
         anchor=Placement.Refit(anchor,footprint,size,options.edge,workArea);
         footprint=size;
-        Placement p = Placement.At(anchor,footprint,lastScale,workArea,expanded);
+        Placement p = Placement.At(anchor,footprint,lastScale*options.CardScale,workArea,expanded);
         card=p.card;
         faceOffset=p.disc.Location;
         lastPaint = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -764,9 +882,10 @@ sealed class OrbForm : Form {
         expanded=!expanded;
         ui.bar=-1;
         ui.hot=CardAction.None;
-        ui.details=false;
         Render();
     }
+
+    internal CardAction CurrentTab { get { return ui.tab; } }
 
     internal void PointerLeft() {
         active=false;
@@ -789,9 +908,16 @@ sealed class OrbForm : Form {
             case CardAction.Refresh:
                 if (!stats.busy) { ui.notice=null; Send("refresh"); }
                 break;
+            case CardAction.Overview:
             case CardAction.Details:
+            case CardAction.Quotas:
                 ui.bar=-1;
-                ui.details=!ui.details;
+                ui.tab=action;
+                break;
+            case CardAction.FlipQuota:
+                if (ui.tab!=CardAction.Quotas) return;
+                options.remaining=!options.remaining;
+                Save();
                 break;
             case CardAction.Collapse:
                 if (expanded) TogglePanel();
@@ -828,6 +954,8 @@ sealed class OrbForm : Form {
             delegate(int i) { options.opacity=i; });
         AddChoices("额度显示",new [] {"已用比例","剩余比例"},options.remaining?1:0,
             delegate(int i) { options.remaining=i==1; });
+        AddChoices("小窗缩放",new [] {"100%","115%","130%"},options.zoom,
+            delegate(int i) { options.zoom=i; });
         menu.Items.Add(new ToolStripSeparator());
         var follow=new ToolStripMenuItem("计量时显示本次用量") {Checked=options.follow};
         follow.Click+=delegate {options.follow=!options.follow; Save(); Render();};
@@ -873,9 +1001,9 @@ sealed class OrbForm : Form {
         base.OnMouseDown(e);
         if (e.Button != MouseButtons.Left) return;
         Point local=CardState.Local(card,e.Location);
-        if (local.Y>=43) {
-            pressed=CardState.Hit(local);
-            pressedCommand=stats.TimerCommand();
+        pressed=ui.Hit(local);
+        if (!CardState.CanDrag(local,pressed)) {
+            pressedCommand=pressed==CardAction.Meter ? stats.TimerCommand() : null;
             Capture=true;
             return;
         }
@@ -894,9 +1022,9 @@ sealed class OrbForm : Form {
         base.OnMouseMove(e);
         if (drag==null) {
             var local=CardState.Local(card,e.Location);
-            var hot=CardState.Hit(local);
-            int bar=ui.details?-1:CardState.Bucket(local);
-            Cursor=local.X<0 || hot!=CardAction.None ? Cursors.Hand : local.Y<43 ? Cursors.SizeAll : Cursors.Default;
+            var hot=ui.Hit(local);
+            int bar=ui.Bucket(local);
+            Cursor=local.X<0 || hot!=CardAction.None ? Cursors.Hand : CardState.CanDrag(local,hot) ? Cursors.SizeAll : Cursors.Default;
             if (hot!=ui.hot || bar!=ui.bar) { ui.hot=hot; ui.bar=bar; Render(); }
             return;
         }
@@ -933,7 +1061,7 @@ sealed class OrbForm : Form {
             CardAction action=pressed;
             pressed=CardAction.None;
             Capture=false;
-            if (action!=CardAction.None && action==CardState.Hit(CardState.Local(card,e.Location)))
+            if (action!=CardAction.None && action==ui.Hit(CardState.Local(card,e.Location)))
                 Command(action,pressedCommand);
             return;
         }

@@ -186,6 +186,7 @@ class OrbHost:
                             if key and key[1:] != revision[1:]:
                                 data = {}
                     payload = dict(data, updated=st["updated"], busy=st["busy"] or s.sync_queued,
+                                   budget=s.prefs.get("budget", 0),
                                    trend=recent.buckets(now) if recent else None,
                                    meterStart=timer[0] if timer else 0, meterEnd=timer[1] if timer else 0,
                                    meterFocused=len(timer)>2, meterIssue=timer_issue,

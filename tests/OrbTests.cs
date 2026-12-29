@@ -43,11 +43,15 @@ static class OrbTests {
             form.BeginMove(new Point(80,120),true);
             form.EndMove();
             Check(!form.Visible && form.Height>form.Width/2,"hidden click-open card");
+            Check(s.budget==12500000000L,"budget transferred as 64-bit tokens");
+            form.Command(CardAction.Quotas);
+            form.Command(CardAction.FlipQuota);
             form.Command(CardAction.Meter,s.TimerCommand());
             form.Command(CardAction.Meter,s.TimerCommand());
             s=read();
             Check(s.Running && s.meterReply=="ok" && s.meterTotal==130,"live frame");
             form.Apply(s);
+            Check(form.CurrentTab==CardAction.Quotas,"timer preserves current tab");
             form.Command(CardAction.Refresh);
             s=read();
             Check(s.Running && s.busy && s.meterReply==null,"refresh after double submit");
@@ -73,12 +77,12 @@ static class OrbTests {
         Check(options.Save(file),"save");
         options = Options.Load(file);
         Check(options.x==-420 && options.y==66 && options.metric==2 && options.size==0 && !options.pinned,"read");
-        File.WriteAllText(file,"{\"size\":100,\"metric\":-1}");
-        Check(Options.Load(file).size==1,"bad size");
+        File.WriteAllText(file,"{\"size\":100,\"metric\":-1,\"zoom\":9}");
+        Check(Options.Load(file).size==1 && Options.Load(file).CardScale==1,"bad size or zoom");
         File.WriteAllText(file,"{\"size\":2,\"metric\":1,\"pinned\":false,\"x\":42,\"y\":120}");
         var old=Options.Load(file);
         Check(!old.Strip && !old.remaining && old.follow && old.Alpha(false)==255 && old.metric==1 &&
-              old.size==2 && old.x==42 && !old.pinned,"upgrade 1.7 preferences");
+              old.size==2 && old.x==42 && !old.pinned && old.CardScale==1,"upgrade 1.7 preferences");
         // Invoke menu commands on a hidden form. No system input or window switching.
         string fixture=Directory.CreateDirectory(Path.Combine(dir,"orb-"+Guid.NewGuid().ToString("N"))).FullName;
         using (var form = new OrbForm(true,fixture)) {
@@ -100,6 +104,9 @@ static class OrbTests {
             saved=Options.Load(Path.Combine(fixture,"orb.json"));
             Check(saved.metric==4 && saved.Strip && saved.remaining && saved.Alpha(false)==128 &&
                   saved.Alpha(true)==255,"saved shape, recent metric, opacity and quota mode");
+            ((ToolStripMenuItem)items[9]).DropDownItems[2].PerformClick();
+            var large=Options.Load(Path.Combine(fixture,"orb.json"));
+            Check(large.CardScale==1.30f && large.Footprint(1)==saved.Footprint(1),"independent panel zoom");
         }
         string dock=Directory.CreateDirectory(Path.Combine(fixture,"dock")).FullName;
         using (var form = new OrbForm(true,dock)) {
@@ -110,11 +117,27 @@ static class OrbTests {
             form.BeginMove(closed.Location,true);
             form.EndMove();
             var open=NativeBounds(form);
-            Check(open.Height>closed.Height && !form.Visible,"left click opens the native panel");
+            Check(open.Height>closed.Height && !form.Visible && form.CurrentTab==CardAction.Overview,"left click opens the native panel");
             form.PointerLeft();
             Check(NativeBounds(form)==open,"panel stays open when pointer leaves");
             form.Command(CardAction.Details);
-            Check(NativeBounds(form)==open,"switch details without leaving");
+            Check(NativeBounds(form)==open && form.CurrentTab==CardAction.Details,"switch details without leaving");
+            form.Command(CardAction.Quotas);
+            form.Command(CardAction.FlipQuota);
+            Check(form.CurrentTab==CardAction.Quotas && NativeBounds(form)==open &&
+                  Options.Load(Path.Combine(dock,"orb.json")).remaining,"quota mode from card persists");
+            form.PopulateMenu();
+            var menu=(ToolStripMenuItem)form.ContextMenuStrip.Items[8];
+            Check(((ToolStripMenuItem)menu.DropDownItems[1]).Checked,"quota mode reflected in context menu");
+            var zoomMenu=(ToolStripMenuItem)form.ContextMenuStrip.Items[9];
+            zoomMenu.DropDownItems[2].PerformClick();
+            var enlarged=NativeBounds(form);
+            Check(enlarged.Height>=open.Height && area.Contains(enlarged) && enlarged.Contains(closed),
+                  "zoom fits available work area and keeps orb anchor");
+            zoomMenu.DropDownItems[0].PerformClick();
+            Check(NativeBounds(form)==open && form.CurrentTab==CardAction.Quotas,"zoom round trip preserves panel");
+            form.Apply(new Stats {today=234,updated=234567000,month=567,budget=500,weekUsed=92});
+            Check(form.CurrentTab==CardAction.Quotas && NativeBounds(form)==open,"refresh preserves quota view");
             form.BeginMove(open.Location,false);
             form.EndMove();
             Check(NativeBounds(form)==open,"header click leaves panel open");
@@ -132,7 +155,10 @@ static class OrbTests {
             form.BeginMove(strip.Location,true);
             form.EndMove();
             var visibleCard=NativeBounds(form);
-            Check(visibleCard.Height>strip.Height && visibleCard.Right==area.Right,"strip opens inward");
+            Check(visibleCard.Height>strip.Height && visibleCard.Right==area.Right &&
+                  form.CurrentTab==CardAction.Quotas,"strip reopens inward on last tab");
+            form.Command(CardAction.Overview);
+            Check(form.CurrentTab==CardAction.Overview && NativeBounds(form)==visibleCard,"return to trend");
             var header=new Point(visibleCard.Left+50,visibleCard.Top+25);
             form.BeginMove(header,false);
             form.ContinueMove(new Point(header.X,header.Y+17));
@@ -169,20 +195,30 @@ static class OrbTests {
         var portrait = Placement.At(new Point(240,400),new Size(120,120),1,new Rectangle(0,0,600,1000),true);
         Check(!portrait.card.IsEmpty && portrait.card.Top==portrait.disc.Bottom,"portrait monitor");
         var work = new Rectangle(-1920,-400,1920,1000);
+        var ui=new CardState();
+        Check(ui.Hit(new Point(220,96))==CardAction.None && ui.Hit(new Point(140,27))==CardAction.None,
+              "quota switch inactive over trend and clear drag area");
+        Check(CardState.CanDrag(new Point(140,27),CardAction.None) &&
+              !CardState.CanDrag(new Point(150,87),CardAction.None),"header drag region");
+        ui.tab=CardAction.Quotas;
+        Check(ui.Bucket(new Point(100,138))==-1,"no trend highlight in quotas");
         foreach (var p in new [] {new Point(-2000,-500),new Point(-100,600),new Point(-900,0)})
         foreach (float scale in new [] {1f,1.25f,1.5f,2f})
+        foreach (int zoom in new [] {0,1,2})
         foreach (int shape in new [] {1,2}) {
-            Size size=new Options {shape=shape}.Footprint(scale);
+            var setting=new Options {shape=shape,zoom=zoom};
+            Size size=setting.Footprint(scale);
             var a=Placement.At(p,size,scale,work,false);
-            var b=Placement.At(p,size,scale,work,true);
+            var b=Placement.At(p,size,scale*setting.CardScale,work,true);
             Check(a.card.IsEmpty && !b.card.IsEmpty,"hover");
             for (int i=1;i<CardState.Buttons.Length;i++) {
                 var r=CardState.Buttons[i];
                 var center=new Point(b.card.Left+(r.Left+r.Width/2)*b.card.Width/OrbArt.CardW,
                                      b.card.Top+(r.Top+r.Height/2)*b.card.Height/OrbArt.CardH);
-                Check(CardState.Hit(CardState.Local(b.card,center))==(CardAction)i,"scaled card control");
+                var local=CardState.Local(b.card,center);
+                Check(ui.Hit(local)==(CardAction)i && !CardState.CanDrag(local,ui.Hit(local)),"scaled card control");
             }
-            Check(CardState.Hit(CardState.Local(b.card,b.disc.Location))==CardAction.None,"face is separate");
+            Check(ui.Hit(CardState.Local(b.card,b.disc.Location))==CardAction.None,"face is separate");
             b.disc.Offset(b.origin);
             b.card.Offset(b.origin);
             Check(b.disc.Location==a.origin && work.Contains(b.disc) && work.Contains(b.card),"fixed anchor");
@@ -193,7 +229,7 @@ static class OrbTests {
         }
         var s = new JavaScriptSerializer().Deserialize<Stats>(
             "{\"today\":12482568,\"net\":2134085,\"month\":297312536,\"unit\":\"compact\","+
-            "\"hit\":87.41,\"shortUsed\":36,\"weekUsed\":58}");
+            "\"hit\":87.41,\"shortUsed\":36,\"weekUsed\":58,\"budget\":400000000}");
         long now = new DateTimeOffset(new DateTime(2026,12,28,14,26,8,DateTimeKind.Local)).ToUnixTimeSeconds();
         s.updated=now*1000;
         s.limitAt=(now-120)*1000;
@@ -204,13 +240,35 @@ static class OrbTests {
         Check(new Stats().Amount(3)==null && new Stats {updated=1,trend=new long[12]}.Amount(4)==0,"unknown vs zero");
         Check(OrbArt.PercentShown(36,true)==64 && OrbArt.PercentShown(103,true)==0 &&
               OrbArt.PercentShown(null,true)==null,"remaining");
+        Check(OrbArt.Percent(99.99)==">99.9%" && OrbArt.Percent(0.01)=="<0.1%" &&
+              OrbArt.Percent(100.02)==">100%" && OrbArt.Percent(100)=="100%","accurate rounding near limits");
         Check(OrbArt.Reset(now+61,now).Contains("2分后") && OrbArt.Reset(now,now)=="等待新快照","countdown");
         Check(s.Quota(false,now)==36 && s.Quota(true,now)==58,"IPC data");
         Check(s.Quota(false,s.shortReset)==null && s.Quota(true,s.weekReset+1)==null,"expired");
+        var both=new Rings(s,now);
+        Check(both.Dual && both.outer==36 && both.inner==58 && both.Primary==58 && both.showWeek,"dual and priority");
+        var weekly=new Rings(s,s.shortReset);
+        Check(!weekly.Dual && weekly.outerWeek && weekly.Primary==58,"weekly fallback");
+        var hit=new Rings(s,s.weekReset);
+        Check(!hit.hasQuota && !hit.Dual && hit.outer==s.hit,"expired quotas use cache ratio");
+        Check(!new Rings(new Stats(),now).Primary.HasValue,"missing data does not show zero");
+        var zero=new Rings(new Stats {shortUsed=0,weekUsed=0},now);
+        Check(zero.Dual && zero.hasQuota && !zero.showWeek && zero.Primary==0,"valid zero with stable tie");
+        var danger=new Rings(new Stats {shortUsed=91,weekUsed=85},now);
+        Check(danger.Primary==91 && !danger.showWeek && OrbArt.PercentShown(danger.Primary,true)==9,"short window tighter");
+        var limit=new Stats {month=105,budget=100,updated=1};
+        Check(limit.BudgetUsed==105 && limit.BudgetBalance=="超出 5","over budget");
+        limit.month=100;
+        Check(limit.BudgetUsed==100 && limit.BudgetBalance=="预算已用完","exact budget");
+        limit.failed=true;
+        Check(!limit.BudgetUsed.HasValue && limit.BudgetBalance=="等待完整数据","incomplete data");
+        Check(new Stats().BudgetBalance=="未设置预算" && new Stats {budget=100}.BudgetUsed==null,"no budget or no data");
+        Check(s.BudgetBalance=="剩余 102,687,464","month balance");
         var card=new Rectangle(0,0,OrbArt.CardW*2,OrbArt.CardH*2);
         var disc=new Rectangle(card.Right,card.Height/2-OrbArt.Side,OrbArt.Side*2,OrbArt.Side*2);
-        for (int i=0;i<12;i++) Check(CardState.Bucket(new Point(34+i*21,100))==i,"hover bar");
-        Check(CardState.Bucket(new Point(277,101))==-1 && CardState.Bucket(new Point(26,90))==-1,"outside chart");
+        ui.tab=CardAction.Overview;
+        for (int i=0;i<12;i++) Check(ui.Bucket(new Point(34+i*21,100+CardState.ContentOffset))==i,"hover bar");
+        Check(ui.Bucket(new Point(277,140))==-1 && ui.Bucket(new Point(26,129))==-1,"outside chart");
         Check(!s.Running && s.TimerCommand()=="timer:start:0","start");
         s.meterStart=(now-838)*1000;
         s.meterTotal=86174;
@@ -225,22 +283,45 @@ static class OrbTests {
             // The left edge here abuts the card's antialiased shadow.
             Check(bitmap.GetPixel(disc.Right-1,disc.Top).A==0 && bitmap.GetPixel(disc.Left+120,disc.Top+120).A==255,
                 "per-pixel transparency");
+            var outer=bitmap.GetPixel(disc.Left+220,disc.Top+120);
+            var inner=bitmap.GetPixel(disc.Left+208,disc.Top+120);
+            Check(outer.G>outer.R+90 && inner.B>inner.G+50,"two distinct painted quota arcs");
             g.Clear(Color.FromArgb(239,242,251));
             g.DrawImageUnscaled(bitmap,32,24);
             preview.Save(Path.Combine(dir,"orb.png"),ImageFormat.Png);
         }
-        using (var bitmap=OrbArt.Paint(s,new Options(),disc,card,now,true,new CardState {details=true}))
+        foreach (bool quotas in new [] {false,true})
+        using (var bitmap=OrbArt.Paint(s,new Options {remaining=quotas},disc,card,now,true,
+                                       new CardState {tab=quotas ? CardAction.Quotas : CardAction.Details}))
         using (var preview=new Bitmap(card.Width+48,card.Height+48))
         using (var g=Graphics.FromImage(preview)) {
             g.Clear(Color.FromArgb(239,242,251));
             g.DrawImage(bitmap,new Rectangle(24,24,card.Width,card.Height),card,GraphicsUnit.Pixel);
-            preview.Save(Path.Combine(dir,"orb-detail.png"),ImageFormat.Png);
+            preview.Save(Path.Combine(dir,quotas?"orb-quota.png":"orb-detail.png"),ImageFormat.Png);
         }
         s.meterEnd=s.meterStart+3661000;
         Check(!s.Running && s.Elapsed(now)=="1:01:01","frozen duration");
         s.meterStart=0;
         s.meterEnd=0;
         s.meterTotal=null;
+        using (var preview=new Bitmap(1035,556))
+        using (var g=Graphics.FromImage(preview)) {
+            g.Clear(Color.FromArgb(225,230,242));
+            for (int i=0;i<3;i++) {
+                var optionsForCard=new Options {zoom=i,remaining=i==1};
+                float scale=optionsForCard.CardScale;
+                var rect=new Rectangle(0,0,(int)Math.Round(OrbArt.CardW*scale),(int)Math.Round(OrbArt.CardH*scale));
+                var sample=new Stats {month=123456789,updated=now*1000,limitAt=s.limitAt,shortReset=now-1,
+                    shortUsed=86,weekUsed=92.5,weekReset=s.weekReset,budget=100000000};
+                if (i==0) sample=new Stats {month=321,updated=now*1000};
+                if (i==2) { sample.failed=true; sample.weekReset=now; }
+                using (var bmp=OrbArt.Paint(sample,optionsForCard,new Rectangle(rect.Right,0,120,120),rect,
+                                            now,true,new CardState {tab=CardAction.Quotas})) {
+                    g.DrawImage(bmp,new Rectangle(new []{0,300,645}[i],10,rect.Width,rect.Height),rect,GraphicsUnit.Pixel);
+                }
+            }
+            preview.Save(Path.Combine(dir,"orb-budget-states.png"),ImageFormat.Png);
+        }
         using (var preview=new Bitmap(872,152))
         using (var g=Graphics.FromImage(preview)) {
             g.Clear(Color.FromArgb(239,242,251));
@@ -264,7 +345,7 @@ static class OrbTests {
                 if (i==2) { s.month=129999990000; s.unit="full"; }
                 if (i==3) s=new Stats {updated=now*1000,failed=true};
                 if (i==4) s=new Stats {busy=true};
-                using (var bmp=OrbArt.Paint(s,new Options {metric=i%3},new Rectangle(0,0,size,size),Rectangle.Empty,
+                using (var bmp=OrbArt.Paint(s,new Options {metric=i%3,size=size==94?0:size==120?1:2},new Rectangle(0,0,size,size),Rectangle.Empty,
                                             i==2 ? s.weekReset : now,true)) {
                     Check(bmp.GetPixel(0,0).A==0 && bmp.GetPixel(size-1,0).A==0 &&
                           bmp.GetPixel(0,size-1).A==0 && bmp.GetPixel(size-1,size-1).A==0,"disc corners");
@@ -273,7 +354,7 @@ static class OrbTests {
             }
             preview.Save(Path.Combine(dir,"orb-sizes.png"),ImageFormat.Png);
         }
-        Console.WriteLine("PASS - native click, sticky panel, header drag, details, collapse, context menu, docking, quota, timer and DPI");
+        Console.WriteLine("PASS - hidden native panel, tab memory, dual rings, budget, remaining toggle, independent zoom, header drag, collapse, menu, docking, timer and DPI");
         return 0;
     }
 }
