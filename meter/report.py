@@ -166,6 +166,26 @@ def overview(index, private=False):
                 home="本机 Codex" if private else str(index.root), zone=time.strftime("%Z"))
 
 
+def report_edges(index, cuts):
+    """Recount only the hours split by a report's exclusive time boundaries."""
+    if not 1 <= len(cuts) <= 2 or any(type(ms) is not int or not 0 < ms < 32503680000000 for ms in cuts):
+        raise ValueError("Invalid report boundaries")
+    # Start from the small hours table. Restrict the individual responses
+    # with the existing events primary key, including for very large logs.
+    query = """
+    SELECT h.fid, h.hour, h.model, sum(e.inp),sum(e.cache),sum(e.out),
+           sum(e.reason),sum(e.total),sum(e.written),count(*),max(e.total),min(e.ms),max(e.ms)
+    FROM hours AS h CROSS JOIN events AS e
+    WHERE h.first < :cut AND h.last >= :cut AND e.fid=h.fid AND e.model=h.model
+      AND e.ms>=h.first AND e.ms<:cut AND hour_key(e.ms)=h.hour
+    GROUP BY h.fid,h.hour,h.model
+    """
+    with closing(connect(index.db)) as c:
+        c.create_function("hour_key",1,lambda ms:int(datetime.fromtimestamp(ms/1000).strftime("%Y%m%d%H")))
+        c.execute("BEGIN")
+        return {str(cut):[list(r) for r in c.execute(query,{"cut":cut})] for cut in set(cuts)}
+
+
 EVENTS_ORDER = {
     "latest": "ms DESC, seq DESC", "oldest": "ms, seq",
     "total": "total DESC, ms DESC, seq DESC",

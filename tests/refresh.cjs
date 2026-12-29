@@ -24,7 +24,7 @@ async function run(){
       if(part==='api/status')return r.fulfill({json:status()})
       if(part==='api/data')return r.fulfill({json:payload()})
       const file=part||'index.html'
-      if(!['index.html','style.css','mark.svg','stats.js','trace.js','live.js','measure.js','app.js'].includes(file))return r.abort()
+      if(!['index.html','style.css','mark.svg','stats.js','trace.js','live.js','measure.js','digest.js','poster.js','reports.js','app.js'].includes(file))return r.abort()
       return r.fulfill({path:path.resolve('meter/web',file)})
     })
     await page.goto(base+'#chats')

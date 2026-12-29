@@ -18,11 +18,11 @@ import webbrowser
 from urllib.parse import urlsplit, parse_qs
 
 from indexer import home, data_dir, Index, database
-from report import overview, detail, load_prefs, store_prefs
+from report import overview, detail, load_prefs, store_prefs, report_edges
 from activity import Measurements, activity, now_ms
 
 ASSETS = {"/":"index.html", "/app.js":"app.js", "/stats.js":"stats.js", "/trace.js":"trace.js", "/live.js":"live.js",
-          "/measure.js":"measure.js",
+          "/measure.js":"measure.js","/digest.js":"digest.js","/poster.js":"poster.js","/reports.js":"reports.js",
           "/style.css":"style.css", "/mark.svg":"mark.svg"}
 TYPES = {".html":"text/html; charset=utf-8", ".js":"text/javascript; charset=utf-8",
          ".css":"text/css; charset=utf-8", ".svg":"image/svg+xml"}
@@ -170,6 +170,15 @@ class Handler(BaseHTTPRequestHandler):
                                       timerIssue=s.timers.issue,queued=s.sync_queued))
             elif url.path == "/api/data":
                 return self.send(s.dataset(),zipped=True)
+            elif url.path == "/api/report-edges":
+                q = parse_qs(url.query, max_num_fields=3)
+                version = int(q["version"][0])
+                if version != s.index.status["version"]:
+                    return self.send(dict(changed=True))
+                result = report_edges(s.index,[int(ms) for ms in q["cut"]])
+                if version != s.index.status["version"]:
+                    return self.send(dict(changed=True))
+                return self.send(dict(edges=result))
             elif url.path == "/api/live":
                 q = parse_qs(url.query, max_num_fields=2)
                 version = int(q["version"][0])

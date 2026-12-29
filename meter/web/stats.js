@@ -100,7 +100,7 @@ export function analyze(data,filters,prefs,today=iso()){
   const {from,to,length}=period(filters,data.first,today)
   const hour=Number.isInteger(filters.hour)?filters.hour:null
   const prior=filters.compareFrom||shift(from,-length)
-  const priorEnd=shift(prior,length-1)
+  const priorEnd=filters.compareUntil||shift(prior,length-1)
   const total=blank(),prev=blank(),month=blank()
   const byProject=new Map(),byModel=new Map(),bySession=new Map(),byDay=new Map(),byChat=new Map()
   const rows=[],calendar=new Map(),lastRows=[],roles=[blank(0),blank(1),blank(2)]

@@ -2,10 +2,12 @@ import {pad,iso,date,shift,days,decode,analyze,chartPeriod,summarize,buckets,csv
 import {traceReport,traceExport,traceView,traceTypes,traceMetrics,spanLabel,tracePageSize} from './trace.js'
 import {windows,activeTimer,duration,stamp,interval,decodeActivity,liveReport,sliceOf,liveRanges,liveView,pointText,livePageSize} from './live.js'
 import {candidates,pickList,comparison,comparisonView,pairOptions,comparisonCsv} from './measure.js'
+import {Reports} from './reports.js'
 
 const $=s=>document.querySelector(s)
 const html=s=>String(s??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'","&#39;")
 const paths={
+ report:'M5 3h10l4 4v14H5zM14 3v5h5M8 17v-3m4 3v-6m4 6v-4',
  threads:'M7 3h10v6H7zM12 9v4M6 16v-3h12v3M3 16h6v5H3zM15 16h6v5h-6z',
  home:'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
  calendar:'M5 5h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V7q0-2 2-2M7 3v4m10-4v4M3 10h18M8 14h.5M12 14h.5M16 14h.5M8 17.5h.5m3.5 0h.5',
@@ -37,7 +39,7 @@ const paths={
  trend:'M3 17l6-6 4 4 8-10m-6 0h6v6',
 }
 const icon=(k,w=18)=>`<svg class="i" width="${w}" height="${w}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${paths[k]}"/></svg>`
-const pages={overview:['用量总览','home'],live:['实时用量','clock'],calendar:['活跃日历','calendar'],trace:['用量追踪','trend'],chats:['对话分析','threads'],sessions:['会话明细','chat'],projects:['项目分析','folder'],models:['模型分析','box'],cost:['额度与费用','coin'],settings:['设置与数据','gear']}
+const pages={overview:['用量总览','home'],live:['实时用量','clock'],calendar:['活跃日历','calendar'],report:['用量报告','report'],trace:['用量追踪','trend'],chats:['对话分析','threads'],sessions:['会话明细','chat'],projects:['项目分析','folder'],models:['模型分析','box'],cost:['额度与费用','coin'],settings:['设置与数据','gear']}
 const colors=['#555bea','#17b79c','#f49a45','#8a61d9','#388be5','#e85b83']
 const metrics={total:'总 Token',input:'输入 Token',output:'输出 Token',hit:'缓存命中率',net:'去缓存用量',cache:'缓存输入',fresh:'未缓存输入',reason:'推理输出',count:'用量记录',active:'活跃会话',peak:'单次峰值',avg:'平均每次',cost:'估算费用'}
 const kinds=['主会话','子代理','自动审核']
@@ -62,7 +64,7 @@ function focusName(ref){
 }
 const liveKey=source=>[liveWindow,selectedTimer()?.[1],source.version,source.private].join('/')
 const activeFilters=()=>page==='trace'?{...filters,...traceFocus,compareFrom:traceBase}:
-  page==='live'?{...filters,chatRef:focusRef()}:filters
+  page==='live'?{...filters,chatRef:focusRef()}:page==='report'?reports.filters(filters):filters
 const detailScope=()=>inspection?.scope||a
 const roleColors=[colors[0],colors[1],colors[2]]
 const listNames={chats:'对话',projects:'项目',models:'模型',sessions:'会话'}
@@ -123,7 +125,7 @@ function nav(){
   $('[data-action=settings]').classList.toggle('active',page==='settings')
   $('#heading').textContent=pages[page][0]
   document.title=pages[page][0]+' · Codex Meter'
-  $('[data-action=export]').hidden=page==='settings'
+  $('[data-action=export]').hidden=page==='settings'||page==='report'
 }
 function init(){
   nav()
@@ -154,7 +156,7 @@ async function poll(force=false){
   polling=true
   lastPoll=Date.now()
   try{
-    const last=prefs,rev=timerRevision
+    const last=prefs,rev=timerRevision,previous=status
     status=await api('status')
     if(rev!==timerRevision||timerBusy)return
     const privacyChanged=data&&status.prefs.private!==data.private
@@ -162,8 +164,10 @@ async function poll(force=false){
     const prefsChanged=!!last&&JSON.stringify(last)!==JSON.stringify(prefs)
     if(!last||prefsChanged)applyTheme()
     if(privacyChanged&&dialog.open)dialog.close()
-    if(privacyChanged){filters.project='';query='';traceResult=null;inspection=null;liveSnapshot=null;$('#view').replaceChildren();$('#filters').replaceChildren();hideTip()}
+    if(privacyChanged)clearPrivateViews()
     const canRefresh=!composing&&!dialog.open&&document.visibilityState==='visible'
+    const reportChanged=page==='report'&&(reports.period?.cut&&reports.period.cut!==status.updated||
+      previous?.busy&&!status.busy||previous?.error!==status.error)
     const timersChanged=JSON.stringify(timers)!==JSON.stringify(status.timers||[])
     if(canRefresh||!data||privacyChanged)timers=status.timers||[]
     if(!liveWindow||(!selectedTimer()&&!windows.some(([k])=>k===liveWindow))){
@@ -200,17 +204,22 @@ async function poll(force=false){
       if(filters.model&&!data.models.includes(filters.model))filters.model=''
       if(page!=='settings'||force||!a||privacyChanged)render(true)
       else updateDiagnostics()
-    }else if((prefsChanged||timersChanged||windowChanged)&&canRefresh)render(true)
+    }else if((prefsChanged||timersChanged||windowChanged||reportChanged)&&canRefresh)render(true)
     renderStatus()
   }catch(err){disconnected(err)}
   finally{polling=false;if(forceNext){forceNext=false;poll(true)}}
+}
+function clearPrivateViews(){
+  reports.reset()
+  filters.project='';query='';traceResult=null;inspection=null;liveSnapshot=null
+  $('#view').replaceChildren();$('#filters').replaceChildren();hideTip()
 }
 async function save(change){
   prefs=await api('settings',{...prefs,...change})
   applyTheme()
   if(prefs.private!==data.private){
-    $('#view').innerHTML='';$('#filters').innerHTML='';$('#tip').hidden=true
-    filters.project='';query='';traceResult=null;inspection=null;liveSnapshot=null;await poll(true)
+    clearPrivateViews()
+    await poll(true)
   }else render()
 }
 function filterBar(){
@@ -220,7 +229,7 @@ function filterBar(){
   const range=activeFilters().range
   const txt=a.hour!==null?dateText(a.from)+' '+pad(a.hour)+':00':a.length===1?a.from:range==='custom'?a.from+' 至 '+a.to:dateText(a.from)+' – '+dateText(a.to)
   $('#filters').innerHTML=`<div class="toolbar">
-    ${page==='live'?liveRanges(liveWindow,timers,{action,select,focusName}):
+    ${page==='report'?reports.controls():page==='live'?liveRanges(liveWindow,timers,{action,select,focusName}):
       `<div class="ranges">${ranges.map(([key,name])=>action('period',name,'',range===key?'on':'',key)).join('')}</div>`+
       action('dates',html(txt),'calendar','datebtn '+(range==='custom'?'active':''))}
     <div class="spacer"></div>
@@ -243,12 +252,18 @@ function render(preserve=false){
     $('#view').innerHTML='<div class="panel empty" role="status">正在读取这个时段的用量…</div>'
     return
   }
+  if(page==='report')reports.prepare(data,status)
   const signature=JSON.stringify([activeFilters(),prefs.rates,iso(),page==='live'?liveRevision:null])
   if(lastAnalysis!==signature){
     a=page==='live'?liveReport(liveSnapshot,data,activeFilters(),prefs):analyze(data,activeFilters(),prefs)
     lastAnalysis=signature
   }
   nav();filterBar();limitRail()
+  if(page==='report'){
+    reports.mount($('#view'),data,a,filters,prefs,status)
+    if(focus)document.getElementById(focus)?.focus({preventScroll:true})
+    return
+  }
   const pending=(page==='chats'||page==='trace'&&traceType==='chats')&&pendingChats()
   $('[data-action=export]').disabled=pending||page==='live'&&(!a.total.count||finishing)
   $('#view').innerHTML=pending?`<div class="panel empty">${icon('threads',30)}<h2>正在关联主对话和子会话</h2><p>完成后自动显示汇总。你可以先查看原始会话明细。</p><a class="link" href="#sessions">查看会话明细 ${icon('right',14)}</a></div>`:
@@ -763,6 +778,7 @@ function help(){
   <p><b>去缓存用量</b>　未缓存输入加输出，适合与 Codex 的简略用量对照。单次使用可能反复带入相同上下文，总量会高于手动输入的文字量。</p>
   <p><b>记录与会话</b>　优先读取逐次响应的 usage。旧格式按累计值差额计算，首条优先采用单次用量。合并配对快照，排除可识别的继承记录与重复计数。一次提问可能包含多次响应。</p>
   <p><b>范围</b>　当日本地时间 00:00 起统计，跨日会话按响应时间分摊。上期取之前相同天数，包含完整自然日。pp 指百分点。默认包含主会话、子代理、自动审核和归档记录。</p>
+  <p><b>用量报告</b>　按本地自然日、周一至周日或自然月统计。未结束时，以上次索引时刻对齐上一期。名称默认按本期用量排名编号，图片和 Markdown 都不会列出对话标题和 ID。</p>
   <p><b>实时用量</b>　按日志中的响应时间统计，包含起点，排除终点。结束时会检查新增日志。分时图中每根柱表示该时段的用量，平均速率使用整段时长。</p>
   <p><b>对话计量</b>　默认包含并行对话。锁定后只计算该对话及其已关联的子代理和审核。计量保存起止时间，锁定时另存对话标识的摘要。回看与对比会按当前日志、筛选和价格重新计算。两次的差值为本次减去对照。</p>
   <p><b>统计边界</b>　只覆盖本机保留的日志。缺失、清理、跨设备、日志格式变更或手动复制会影响完整性。模型优先取响应记录，其次取轮次上下文。额度使用日志快照。</p></div>`
@@ -779,7 +795,7 @@ function settings(){
     <section class="panel source"><div class="panel-head"><h2>本机数据源</h2>${action('rebuild','重建索引','sync')}</div>
     <code>${html(data.home)}</code><p class="note">只读扫描 sessions 和 archived_sessions 中的 JSONL 与 Zstandard 压缩日志。会话名称来自 session_index.jsonl。程序只在本机提供面板，索引保存在 EXE 旁的 .meter 目录，不保存对话正文。显示时间采用系统本地时区。</p>
     <div id="diagnostics">${diagnostics()}</div></section>
-    <section class="panel"><div class="panel-head"><h2>统计口径</h2><small>Codex Meter · v1.4</small></div>${help()}</section>`
+    <section class="panel"><div class="panel-head"><h2>统计口径</h2><small>Codex Meter · v1.5</small></div>${help()}</section>`
 }
 function modal(title,body,cls=''){
   $('#tip').hidden=true
@@ -898,10 +914,14 @@ async function detail(fid,p=0,order='latest'){
 }
 function download(rows,format,name,scope=a){
   const payload=format==='csv'?csv(rows):JSON.stringify(rows.slice(1).map(row=>Object.fromEntries(rows[0].map((k,i)=>[k,row[i]]))),null,2)
-  const url=URL.createObjectURL(new Blob([payload],{type:format==='csv'?'text/csv;charset=utf-8':'application/json'}))
-  const anchor=document.createElement('a')
   const hour=scope.bounds?'_'+scope.bounds.start+'-'+scope.bounds.end:scope.hour===null?'':'_'+pad(scope.hour)+'h'
-  anchor.href=url;anchor.download='codex-'+name+'-'+scope.from+'_'+scope.to+hour+'.'+format
+  saveBlob(new Blob([payload],{type:format==='csv'?'text/csv;charset=utf-8':'application/json'}),
+    'codex-'+name+'-'+scope.from+'_'+scope.to+hour+'.'+format)
+}
+function saveBlob(blob,name){
+  const url=URL.createObjectURL(blob)
+  const anchor=document.createElement('a')
+  anchor.href=url;anchor.download=name
   document.body.append(anchor);anchor.click();anchor.remove()
   setTimeout(()=>URL.revokeObjectURL(url),20000)
 }
@@ -972,6 +992,16 @@ async function act(id,key){
   if(id==='close')return dialog.close()
   if(id==='retry')return poll(true)
   if(!data)return
+  if(id==='report-peak'){
+    inspection=reports.peakScope(data,filters,prefs)
+    if(inspection)inspectSessions()
+    return
+  }
+  if(id==='report-clear'){
+    reports.anchor=''
+    return act('clear')
+  }
+  if(id.startsWith('report-'))return reports.command(id,key)
   switch(id){
     case 'settings':navigate('settings');break
     case 'help':modal('统计口径',help());break
@@ -1126,6 +1156,7 @@ document.addEventListener('compositionend',e=>{composing=false;search(e.target)}
 document.addEventListener('input',e=>{if(!composing&&!e.isComposing)search(e.target)})
 document.addEventListener('change',e=>{
   const el=e.target,v=el.value
+  if(el.id.startsWith('report-'))return reports.command(el.id,el.type==='checkbox'?el.checked:v).catch(err=>toast(err.message))
   switch(el.id){
     case 'model-filter':filters.model=v;listPage=0;render();break
     case 'step':step=v;render();break
@@ -1165,6 +1196,7 @@ document.addEventListener('keydown',e=>{
 window.addEventListener('hashchange',()=>{
   if(dialog.open)dialog.close()
   const next=route()
+  if(next!=='report')reports.reset()
   if(next!=='trace'){traceFocus=null;traceBase='';traceResult=null;traceTimeline=[]}
   else if(!traceFocus){traceMetric=traceMetrics.includes(metric)?metric:rankBy;traceSort='impact'}
   if(next==='live'){liveSnapshot=null;liveWindow=String(activeTimer(timers)||liveWindow||'m60')}
@@ -1175,6 +1207,7 @@ window.addEventListener('scroll',hideTip,{passive:true})
 matchMedia('(prefers-color-scheme:dark)').addEventListener('change',applyTheme)
 dialog.addEventListener('close',()=>{if(!dialog.open){openChat=null;inspection=null;chatPage=0;chatRole='';picker=null;pair=null;dialog.replaceChildren()}})
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)poll()})
+const reports=new Reports({action,icon,tabs,html,api,saveBlob,render})
 init();resetTable();poll(true)
 setInterval(()=>{if($('#elapsed'))$('#elapsed').textContent=duration(Date.now()-activeTimer(timers))},1000)
 setInterval(()=>{if(!document.hidden||Date.now()-lastPoll>45000)poll(false)},2500)

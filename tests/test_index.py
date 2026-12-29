@@ -10,7 +10,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"meter"))
 from indexer import Index, connect
-from report import overview, detail, store_prefs, load_prefs
+from report import overview, detail, store_prefs, load_prefs, report_edges
 from parse import BLOCK, scan_file
 from activity import Measurements, activity
 
@@ -114,6 +114,25 @@ class TestIndex(unittest.TestCase):
         with self.assertRaises(ValueError):
             clock.change("start",0,now)
         self.assertEqual(clock.path.read_text(encoding="utf8"),bad)
+    def test_report_partial_hour_matches_raw_responses(self):
+        self.f.write_bytes(self.meta+self.ctx+b"".join(
+            record(str(i),usage(n,2,3,1),None,sec,model)
+            for i,(n,sec,model) in enumerate([(10,1,"A"),(20,5,"A"),(30,6,"B"),(40,10,"A"),
+                                               (50,11,"B"),(60,3601,"A"),(70,3605,"A")])))
+        self.assertEqual(self.scan(),(7,301))
+        start=int(NOW.timestamp()*1000)
+        cuts=[start+10000,start+3605000]
+        result=report_edges(self.index,cuts)
+        rows=result[str(cuts[0])]
+        self.assertEqual({r[2]:r[7] for r in rows},{"A":36,"B":33})
+        first=next(r for r in rows if r[2]=="A")
+        self.assertEqual(first[3:11],[30,4,6,2,36,0,2,23])
+        self.assertEqual(first[11:],[start+1000,start+5000])
+        self.assertEqual(result[str(cuts[1])][0][7],63)
+        self.assertEqual(report_edges(self.index,[start+1000])[str(start+1000)],[])
+        for invalid in ([],[0],[True],[1,2,3]):
+            with self.assertRaises(ValueError):
+                report_edges(self.index,invalid)
     def test_direct_compaction_and_paired_events(self):
         self.f.write_bytes(self.meta+self.ctx+record("a",usage(70,20,10,5),usage(70,20,10,5))+
              checkpoint(usage(70,20,10,5),usage(70,20,10,5))+
