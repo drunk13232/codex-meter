@@ -1,4 +1,5 @@
 """A private, aggregate-only pipe between the local index and the Windows orb."""
+from array import array
 from bisect import bisect_left
 from contextlib import closing
 from datetime import date
@@ -16,19 +17,20 @@ from report import _metadata, conversations
 
 
 class RecentUsage:
-    """Twelve rolling five-minute totals, evaluated without polling SQLite."""
-    STEP = 5 * 60 * 1000
+    """All four charts and their preceding intervals share one rolling index."""
+    WINDOWS = ((5, 10), (15, 15), (60, 12), (300, 15))  # minutes, bars
+    LOOKBACK = 2 * max(minutes for minutes, _ in WINDOWS) * 60_000
 
     def __init__(self, now, timer=()):
         self.since = now
         self.timer = timer
-        self.times = []
-        self.sums = [0]
+        self.times = array("q")
+        self.sums = array("q", [0])
 
     def load(self, db):
         # Skip inactive sessions just as the live page does. Keep future rows
         # out of the totals until the local clock actually reaches them.
-        start = self.since - 12 * self.STEP
+        start = self.since - self.LOOKBACK
         for ms, total in db.execute("""
                 SELECT ms,total FROM events
                 WHERE fid IN (SELECT fid FROM hours WHERE last>=?1)
@@ -36,9 +38,18 @@ class RecentUsage:
             self.times.append(ms)
             self.sums.append(self.sums[-1] + total)
 
-    def buckets(self, now):
-        cuts = [self.sums[bisect_left(self.times, now-i*self.STEP)] for i in range(12,-1,-1)]
-        return [b-a for a,b in zip(cuts,cuts[1:])]
+    def windows(self, now):
+        # Half-open ranges match the live page. A response exactly at a cut
+        # belongs to the newer bar, never to the preceding period as well.
+        result = []
+        for minutes, count in self.WINDOWS:
+            length = minutes * 60_000
+            step = length // count
+            previous = self.sums[bisect_left(self.times, now - 2 * length)]
+            cuts = [self.sums[bisect_left(self.times, now - i * step)] for i in range(count, -1, -1)]
+            result.append(dict(minutes=minutes, previous=cuts[0] - previous,
+                               bars=[b - a for a, b in zip(cuts, cuts[1:])]))
+        return result
 
     def timer_changed(self, now):
         # A timestamp exactly at the last exclusive cut was not counted yet.
@@ -180,14 +191,14 @@ class OrbHost:
                             window = RecentUsage(now,timer)
                             data = snapshot(s.index, revision[1], window)
                             key, recent = revision, window
-                        except (sqlite3.Error, ValueError, OSError):
+                        except (sqlite3.Error, ValueError, OverflowError, OSError):
                             failed = True
                             recent = None
                             if key and key[1:] != revision[1:]:
                                 data = {}
                     payload = dict(data, updated=st["updated"], busy=st["busy"] or s.sync_queued,
                                    budget=s.prefs.get("budget", 0),
-                                   trend=recent.buckets(now) if recent else None,
+                                   windows=recent.windows(now) if recent else None,
                                    meterStart=timer[0] if timer else 0, meterEnd=timer[1] if timer else 0,
                                    meterFocused=len(timer)>2, meterIssue=timer_issue,
                                    failed=failed, manual=not s.prefs["refresh"], unit=s.prefs["unit"])

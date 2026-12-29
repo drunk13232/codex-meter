@@ -25,7 +25,7 @@ def main():
         logs = home / "sessions"
         logs.mkdir(parents=True)
         (data/"settings.json").write_text('{"refresh":5}', encoding="ascii")
-        dock = dict(metric=4,shape=0,edge=1,opacity=1,remaining=True,x=900,y=100)
+        dock = dict(metric=4,chart=3,shape=0,edge=1,opacity=1,remaining=True,x=900,y=100)
         (data/"orb.json").write_text(json.dumps(dock), encoding="ascii")
         child = subprocess.Popen([str(exe), "--headless"], cwd=root,
             env=dict(os.environ, METER_DATA=tmp, CODEX_HOME=str(home)),
@@ -55,7 +55,7 @@ def main():
             started=api("timer",action="start",running=0)["record"][0]
             orb = api("orb",action="open",marker=secrets.token_hex(16))
             assert orb["active"] and not orb["minimized"]
-            print("Hidden orb active with saved recent-hour strip, no dashboard requests for 35 seconds",flush=True)
+            print("Hidden orb active with saved five-hour chart strip, no dashboard requests for 35 seconds",flush=True)
             time.sleep(3)
             amount = dict(input_tokens=120,cached_input_tokens=45,output_tokens=10,total_tokens=130)
             row = dict(type="token_usage_record",timestamp=datetime.now().astimezone().isoformat(),

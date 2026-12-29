@@ -44,6 +44,13 @@ static class OrbTests {
             form.EndMove();
             Check(!form.Visible && form.Height>form.Width/2,"hidden click-open card");
             Check(s.budget==12500000000L,"budget transferred as 64-bit tokens");
+            form.Command(CardAction.Trends);
+            for (int i=0;i<4;i++) {
+                form.Command(CardAction.Five+i);
+                var window=s.Window(form.CurrentRange);
+                Check(window!=null && window.Total()==1129 && window.previous==0,"cross-language trend data");
+            }
+            form.Command(CardAction.ShowChart);
             form.Command(CardAction.Quotas);
             form.Command(CardAction.FlipQuota);
             form.Command(CardAction.Meter,s.TimerCommand());
@@ -52,6 +59,8 @@ static class OrbTests {
             Check(s.Running && s.meterReply=="ok" && s.meterTotal==130,"live frame");
             form.Apply(s);
             Check(form.CurrentTab==CardAction.Quotas,"timer preserves current tab");
+            var options=Options.Load(Path.Combine(Environment.GetEnvironmentVariable("METER_DATA"),"orb.json"));
+            Check(!options.ShowingChart(s) && options.chart==3,"timer overrides saved chart");
             form.Command(CardAction.Refresh);
             s=read();
             Check(s.Running && s.busy && s.meterReply==null,"refresh after double submit");
@@ -61,10 +70,20 @@ static class OrbTests {
             s=read();
             Check(!s.Running && s.meterReply=="ok" && s.meterTotal==130,"completed frame");
             form.Apply(s);
+            Check(options.ShowingChart(s) && s.Window(options.chart).Total()==1129,"return to all-project chart");
             form.Command(CardAction.Collapse);
             form.Close();
         }
         return 0;
+    }
+
+    static UsageWindow[] ExampleWindows() {
+        return new [] {
+            new UsageWindow {minutes=5,previous=32728,bars=new long[]{0,0,2000,2260,7200,1500,300,2400,5700,980}},
+            new UsageWindow {minutes=15,previous=24480,bars=new long[]{4600,9900,12600,3000,11900,7200,1500,5000,17000,2028,0,4260,8700,2700,6680}},
+            new UsageWindow {minutes=60,previous=227000,bars=new long[]{19012,32870,0,1115,26000,58481,15500,3080,5900,42000,32728,22340}},
+            new UsageWindow {minutes=300,previous=580000,bars=new long[]{4000,2000,43200,19000,61000,81000,0,20000,112000,75000,123000,29000,52997,103061,102968}}
+        };
     }
 
     static int Verify() {
@@ -77,12 +96,12 @@ static class OrbTests {
         Check(options.Save(file),"save");
         options = Options.Load(file);
         Check(options.x==-420 && options.y==66 && options.metric==2 && options.size==0 && !options.pinned,"read");
-        File.WriteAllText(file,"{\"size\":100,\"metric\":-1,\"zoom\":9}");
-        Check(Options.Load(file).size==1 && Options.Load(file).CardScale==1,"bad size or zoom");
+        File.WriteAllText(file,"{\"size\":100,\"metric\":-1,\"zoom\":9,\"chart\":4}");
+        Check(Options.Load(file).size==1 && Options.Load(file).CardScale==1 && Options.Load(file).chart==-1,"bad size, zoom or range");
         File.WriteAllText(file,"{\"size\":2,\"metric\":1,\"pinned\":false,\"x\":42,\"y\":120}");
         var old=Options.Load(file);
         Check(!old.Strip && !old.remaining && old.follow && old.Alpha(false)==255 && old.metric==1 &&
-              old.size==2 && old.x==42 && !old.pinned && old.CardScale==1,"upgrade 1.7 preferences");
+              old.size==2 && old.x==42 && !old.pinned && old.CardScale==1 && old.chart==-1,"upgrade 1.7 preferences");
         // Invoke menu commands on a hidden form. No system input or window switching.
         string fixture=Directory.CreateDirectory(Path.Combine(dir,"orb-"+Guid.NewGuid().ToString("N"))).FullName;
         using (var form = new OrbForm(true,fixture)) {
@@ -107,10 +126,15 @@ static class OrbTests {
             ((ToolStripMenuItem)items[9]).DropDownItems[2].PerformClick();
             var large=Options.Load(Path.Combine(fixture,"orb.json"));
             Check(large.CardScale==1.30f && large.Footprint(1)==saved.Footprint(1),"independent panel zoom");
+            ((ToolStripMenuItem)items[10]).DropDownItems[1].PerformClick();
+            Check(Options.Load(Path.Combine(fixture,"orb.json")).chart==0 && form.CurrentRange==0,"select five minutes from menu");
+            ((ToolStripMenuItem)items[3]).DropDownItems[1].PerformClick();
+            var reset=Options.Load(Path.Combine(fixture,"orb.json"));
+            Check(reset.metric==1 && reset.chart==-1,"choose center metric to exit chart");
         }
         string dock=Directory.CreateDirectory(Path.Combine(fixture,"dock")).FullName;
         using (var form = new OrbForm(true,dock)) {
-            form.Apply(new Stats {today=123,updated=123456000,trend=new long[12]});
+            form.Apply(new Stats {today=123,updated=123456000,windows=ExampleWindows()});
             var area=Screen.FromHandle(form.Handle).WorkingArea;
             Check(form.Width==form.Height && !form.Visible,"native disc");
             var closed=NativeBounds(form);
@@ -120,7 +144,31 @@ static class OrbTests {
             Check(open.Height>closed.Height && !form.Visible && form.CurrentTab==CardAction.Overview,"left click opens the native panel");
             form.PointerLeft();
             Check(NativeBounds(form)==open,"panel stays open when pointer leaves");
+            string prefs=Path.Combine(dock,"orb.json");
+            for (int metric=0;metric<5;metric++) {
+                form.Command(CardAction.Today+metric);
+                Check(Options.Load(prefs).metric==metric && NativeBounds(form)==open,"set face from overview");
+            }
+            form.Command(CardAction.Trends);
+            for (int i=0;i<4;i++) {
+                form.Command(CardAction.Five+i);
+                Check(form.CurrentRange==i && NativeBounds(form)==open,"change span in place");
+                form.Command(CardAction.ShowChart);
+                Check(Options.Load(prefs).chart==i && Options.Load(prefs).metric==4,"preserve original metric");
+            }
+            form.Command(CardAction.Five);
+            Check(Options.Load(prefs).chart==3,"browse independently of pinned span");
+            form.Command(CardAction.FiveHours);
+            form.Command(CardAction.ShowChart);
+            Check(Options.Load(prefs).chart==-1 && Options.Load(prefs).metric==4,"restore preference");
+            form.Command(CardAction.ShowChart);
+            form.TogglePanel();
+            form.TogglePanel();
+            Check(form.CurrentTab==CardAction.Trends && form.CurrentRange==3 && NativeBounds(form)==open,"trend remembered on reopen");
             form.Command(CardAction.Details);
+            form.Command(CardAction.Today);
+            form.Command(CardAction.ShowChart);
+            Check(Options.Load(prefs).chart==3,"inactive tab ignores metric and chart actions");
             Check(NativeBounds(form)==open && form.CurrentTab==CardAction.Details,"switch details without leaving");
             form.Command(CardAction.Quotas);
             form.Command(CardAction.FlipQuota);
@@ -178,6 +226,7 @@ static class OrbTests {
         }
         using (var form = new OrbForm(true,dock)) {
             form.Apply(new Stats {today=1,updated=123456000});
+            Check(form.CurrentRange==3,"restart remembers pinned range");
             Check(form.Height<form.Width/2 && !form.Visible,"native restart stays docked");
             form.TogglePanel();
             form.PopulateMenu();
@@ -196,8 +245,24 @@ static class OrbTests {
         Check(!portrait.card.IsEmpty && portrait.card.Top==portrait.disc.Bottom,"portrait monitor");
         var work = new Rectangle(-1920,-400,1920,1000);
         var ui=new CardState();
-        Check(ui.Hit(new Point(220,96))==CardAction.None && ui.Hit(new Point(140,27))==CardAction.None,
-              "quota switch inactive over trend and clear drag area");
+        Check(ui.Hit(new Point(220,96))==CardAction.RecentFive && ui.Hit(new Point(140,27))==CardAction.None,
+              "overview five minute shortcut and clear drag area");
+        Check(ui.Hit(new Point(60,118))==CardAction.RecentHour && ui.Hit(new Point(220,118))==CardAction.RecentFive,
+              "hour amount on left, five minutes on right");
+        Check(ui.Hit(new Point(200,199))==CardAction.Today && ui.Hit(new Point(200,220))==CardAction.Net &&
+              ui.Hit(new Point(200,241))==CardAction.Month,"overview daily, net, monthly order");
+        ui.tab=CardAction.Details;
+        Check(ui.Hit(new Point(220,96))==CardAction.None,"no controls over daily detail");
+        ui.tab=CardAction.Trends;
+        for (int j=0;j<4;j++) {
+            ui.range=j;
+            int count=UsageWindow.Counts[j];
+            for (int n=0;n<count;n++) {
+                int x=CardState.Chart.Left+(2*n+1)*CardState.Chart.Width/(count*2);
+                Check(ui.Bucket(new Point(x,CardState.Chart.Top+CardState.ContentOffset))==n,"variable chart selection");
+            }
+            Check(ui.Bucket(new Point(CardState.Chart.Right,190))==-1,"outside chart");
+        }
         Check(CardState.CanDrag(new Point(140,27),CardAction.None) &&
               !CardState.CanDrag(new Point(150,87),CardAction.None),"header drag region");
         ui.tab=CardAction.Quotas;
@@ -212,6 +277,8 @@ static class OrbTests {
             var b=Placement.At(p,size,scale*setting.CardScale,work,true);
             Check(a.card.IsEmpty && !b.card.IsEmpty,"hover");
             for (int i=1;i<CardState.Buttons.Length;i++) {
+                ui.tab=i==(int)CardAction.FlipQuota ? CardAction.Quotas : i>=(int)CardAction.Today ?
+                       CardAction.Overview : i>=(int)CardAction.Five ? CardAction.Trends : CardAction.Details;
                 var r=CardState.Buttons[i];
                 var center=new Point(b.card.Left+(r.Left+r.Width/2)*b.card.Width/OrbArt.CardW,
                                      b.card.Top+(r.Top+r.Height/2)*b.card.Height/OrbArt.CardH);
@@ -235,9 +302,23 @@ static class OrbTests {
         s.limitAt=(now-120)*1000;
         s.shortReset=now+9920;
         s.weekReset=now+164400;
-        s.trend=new long[]{19012,32870,0,1115,26000,58481,15500,3080,5900,42000,32728,22340};
+        s.windows=ExampleWindows();
         Check(s.Amount(3)==22340 && s.Amount(4)==259026 && s.Amount(0)==12482568,"rolling metrics");
-        Check(new Stats().Amount(3)==null && new Stats {updated=1,trend=new long[12]}.Amount(4)==0,"unknown vs zero");
+        var empty=new Stats {updated=1,windows=ExampleWindows()};
+        empty.windows[2].bars=new long[12];
+        Check(new Stats().Amount(3)==null && empty.Amount(4)==0,"unknown vs zero");
+        empty.windows[2].bars=new long[11];
+        Check(empty.Window(2)==null && empty.Amount(4)==null,"invalid bar count");
+        Check(s.Window(1).Total()==97068 && s.Window(1).Change()=="增加 296.5%" &&
+              s.Window(0).Change()=="减少 31.7%","rolling comparison");
+        Check(s.Window(0).Interval(8)=="1分钟 至 30秒前" && s.Window(3).Interval(14)=="最近 20分钟" &&
+              s.Window(3).Interval(0)=="5小时 至 4小时40分前","relative bar labels");
+        Check(s.Window(1).Average()=="6,471.2" &&
+              new UsageWindow {minutes=300,bars=new long[]{1}}.Average()=="<0.01","full-window rates including idle time");
+        var baseline=new UsageWindow {minutes=5,bars=new long[10]};
+        Check(baseline.Change()=="持平","zero to zero");
+        baseline.bars[0]=123;
+        Check(baseline.Change()=="上段无用量","no misleading percent when previous is zero");
         Check(OrbArt.PercentShown(36,true)==64 && OrbArt.PercentShown(103,true)==0 &&
               OrbArt.PercentShown(null,true)==null,"remaining");
         Check(OrbArt.Percent(99.99)==">99.9%" && OrbArt.Percent(0.01)=="<0.1%" &&
@@ -304,6 +385,37 @@ static class OrbTests {
         s.meterStart=0;
         s.meterEnd=0;
         s.meterTotal=null;
+        var trends=new CardState {tab=CardAction.Trends,range=1};
+        using (var bitmap=OrbArt.Paint(s,new Options {chart=1},disc,card,now,true,trends))
+        using (var preview=new Bitmap(bitmap.Width+64,bitmap.Height+48))
+        using (var g=Graphics.FromImage(preview)) {
+            g.Clear(Color.FromArgb(239,242,251));
+            g.DrawImageUnscaled(bitmap,32,24);
+            var high=bitmap.GetPixel(disc.Left+128,disc.Top+150);
+            Check(high.B>high.R+70,"mini chart peak visible");
+            preview.Save(Path.Combine(dir,"orb-trends.png"),ImageFormat.Png);
+        }
+        using (var preview=new Bitmap(960,564))
+        using (var g=Graphics.FromImage(preview)) {
+            g.Clear(Color.FromArgb(239,242,251));
+            for (int i=0;i<4;i++) {
+                var config=new Options {chart=i,size=i%3};
+                using (var small=OrbArt.Paint(s,config,new Rectangle(Point.Empty,config.Footprint(1)),Rectangle.Empty,now,true))
+                    g.DrawImageUnscaled(small,i*240+(240-small.Width)/2,4+(146-small.Height)/2);
+                config.shape=2;
+                config.size=1;
+                using (var strip=OrbArt.Paint(s,config,new Rectangle(Point.Empty,config.Footprint(2)),Rectangle.Empty,now,true))
+                    g.DrawImageUnscaled(strip,i*240,151);
+            }
+            for (int i=0;i<3;i++) {
+                var area=new Rectangle(0,0,300,409);
+                var state=new CardState {tab=CardAction.Trends,range=i==0?0:3,bar=i==0?8:-1};
+                using (var test=OrbArt.Paint(i==2?new Stats {failed=true}:s,new Options(),
+                       new Rectangle(300,0,120,120),area,now,true,state))
+                    g.DrawImage(test,new Rectangle(10+i*320,254,300,302),new Rectangle(0,42,300,302),GraphicsUnit.Pixel);
+            }
+            preview.Save(Path.Combine(dir,"orb-trend-sizes.png"),ImageFormat.Png);
+        }
         using (var preview=new Bitmap(1035,556))
         using (var g=Graphics.FromImage(preview)) {
             g.Clear(Color.FromArgb(225,230,242));
@@ -354,7 +466,7 @@ static class OrbTests {
             }
             preview.Save(Path.Combine(dir,"orb-sizes.png"),ImageFormat.Png);
         }
-        Console.WriteLine("PASS - hidden native panel, tab memory, dual rings, budget, remaining toggle, independent zoom, header drag, collapse, menu, docking, timer and DPI");
+        Console.WriteLine("PASS - four trends, chart pin/restore, metric shortcuts, native panel, tab memory, dual rings, budget, zoom, drag, collapse, menu, docking, timer and DPI");
         return 0;
     }
 }

@@ -97,12 +97,50 @@ class TestIndex(unittest.TestCase):
             db.commit()
         history=RecentUsage(ms)
         snapshot(self.index,end.date(),history)
-        self.assertEqual(history.buckets(ms),[12,16]+[0]*8+[32,448])
-        self.assertEqual(history.buckets(ms+1)[11],896)
-        self.assertEqual(sum(history.buckets(ms+3600002)),0)
+        self.assertEqual(history.windows(ms)[2]["bars"],[12,16]+[0]*8+[32,448])
+        self.assertEqual(history.windows(ms+1)[2]["bars"][11],896)
+        self.assertEqual(sum(history.windows(ms+3600002)[2]["bars"]),0)
         for delta in (0,1,2,60000,300000,300001,1800000,3600001):
             expected=activity(self.index,ms+delta-3600000,ms+delta)
-            self.assertEqual(sum(history.buckets(ms+delta)),sum(row[7] for row in expected["rows"]))
+            self.assertEqual(sum(history.windows(ms+delta)[2]["bars"]),sum(row[7] for row in expected["rows"]))
+
+    def test_orb_trend_and_previous_interval_match_activity(self):
+        end=NOW.replace(hour=0,minute=2)
+        ms=int(end.timestamp()*1000)
+        spans=((5,10),(15,15),(60,12),(300,15))
+        points={0,1,-1}
+        for minutes,count in spans:
+            width=minutes*60000
+            for i in range(count+1):
+                points.update([-width*i//count,-width*i//count-1])
+            points.update([-2*width,-2*width-1])
+        with closing(connect(self.index.db)) as db:
+            for i,offset in enumerate(sorted(points)):
+                fid=1+i%3
+                amount=(i+1)*100000000
+                db.execute("INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                           (fid,i,ms+offset,"model",amount,0,0,0,amount,0,0))
+                hour=int(datetime.fromtimestamp((ms+offset)/1000).strftime("%Y%m%d%H"))
+                db.execute("INSERT INTO hours VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                           (fid,hour,str(i),amount,0,0,0,amount,0,1,amount,ms+offset,ms+offset))
+            db.commit()
+        recent=RecentUsage(ms)
+        snapshot(self.index,end.date(),recent)
+        def exact(start,stop):
+            return sum(row[7] for row in activity(self.index,start,stop)["rows"])
+        for t in (ms,ms+1,ms+300001,ms+36000001):
+            frames=recent.windows(t)
+            self.assertEqual(len(frames),4)
+            for frame,(minutes,count) in zip(frames,spans):
+                self.assertEqual(set(frame),{"minutes","bars","previous"})
+                self.assertEqual(frame["minutes"],minutes)
+                width=minutes*60000
+                step=width//count
+                expected=[exact(a,a+step) for a in range(t-width,t,step)]
+                self.assertEqual(frame["bars"],expected)
+                self.assertEqual(frame["previous"],exact(t-width*2,t-width))
+            self.assertEqual(sum(frames[0]["bars"]),frames[2]["bars"][-1])
+            self.assertEqual(sum(frames[1]["bars"]),sum(frames[2]["bars"][-3:]))
 
     def test_orb_expiry_while_idle_and_clock_rollback(self):
         self.f.write_bytes(self.meta+self.ctx+record("first",usage(100),usage(100),sec=0))
@@ -117,8 +155,9 @@ class TestIndex(unittest.TestCase):
             host._serve(child,"a"*32,Event(),{})
             self.assertEqual(read.call_count,2)
         frames=[json.loads(call.args[0]) for call in child.stdin.write.call_args_list]
-        self.assertEqual([r["trend"][-1] for r in frames],[100,0,0])
-        self.assertEqual([sum(r["trend"]) for r in frames],[100,100,0])
+        self.assertEqual([r["windows"][2]["bars"][-1] for r in frames],[100,0,0,0])
+        self.assertEqual([sum(r["windows"][2]["bars"]) for r in frames],[100,100,0,0])
+        self.assertEqual([r["windows"][2]["previous"] for r in frames],[0,0,100,0])
 
     def test_orb_budget_changes_without_reindex(self):
         self.f.write_bytes(self.meta+self.ctx+record("first",usage(100,20),usage(100,20)))
