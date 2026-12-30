@@ -25,7 +25,7 @@ from activity import Measurements, activity, now_ms
 from ranking import Ranking
 from orb import OrbHost
 
-APP_VERSION = "1.15.0"
+APP_VERSION = "1.16.0"
 ASSETS = {"/":"index.html", "/app.js":"app.js", "/stats.js":"stats.js", "/trace.js":"trace.js", "/live.js":"live.js",
           "/measure.js":"measure.js","/digest.js":"digest.js","/poster.js":"poster.js","/reports.js":"reports.js",
           "/ranking.js":"ranking.js",
@@ -97,13 +97,14 @@ class Dashboard(ThreadingHTTPServer):
                 return False
             # Merge any number of clicks during a scan into a single follow-up.
             # Rebuilds are explicit and never deferred.
-            if not self.index.start(full):
+            started = self.index.start(full)
+            if started is False:
                 if not full:
                     self.sync_queued = True
                 return False
             self.sync_queued = False
             self.last_sync = time.monotonic()
-            return True
+            return started
 
     def request_restart(self, instance):
         # A delayed click from a second window must not restart the successor.
@@ -276,7 +277,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(s.prefs)
                 if url.path == "/api/sync":
                     full = body.get("full") is True
-                    if not s.sync(full) and full:
+                    started = s.sync(full)
+                    if started is None:
+                        return self.send({"error":"无法启动日志检查，请稍后重试。"},503)
+                    if not started and full:
                         return self.send({"error":"请等当前更新完成后再重建索引。"},409)
                     return self.send(dict(**s.index.status,queued=s.sync_queued))
                 if url.path == "/api/timer":

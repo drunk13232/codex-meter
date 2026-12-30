@@ -36,18 +36,28 @@ def open_writer_refresh(build, data):
             worker=threading.Thread(target=app.orb._serve,args=(child,"f"*32,threading.Event(),{}),daemon=True)
             worker.start()
             try:
+                injected=False
                 until=time.monotonic()+12
                 while child.poll() is None and time.monotonic()<until:
-                    app.service_actions()
+                    if app.sync_queued and not injected:
+                        # Simulate a transient worker allocation failure on the
+                        # first native refresh. The next click must still work.
+                        with patch("indexer.threading.Thread.start",side_effect=RuntimeError("no worker")):
+                            app.service_actions()
+                        injected=True
+                        assert app.index.status["startFailed"] and not app.index.lock.locked()
+                    else:
+                        app.service_actions()
                     time.sleep(.05)
                 assert child.wait(timeout=1)==0,child.stderr.read().decode(errors="replace")
+                assert injected and not app.index.status["startFailed"]
                 assert app.index.status["changed"]==1 and not app.restarting.is_set()
             finally:
                 app.orb.close()
                 worker.join(timeout=5)
                 child.stderr.close()
             assert not worker.is_alive()
-        print("PASS - compact refresh button -> manual scan of open writer -> 480 in both native metrics")
+        print("PASS - compact refresh -> failed worker -> retry on same service -> 480 in both native metrics")
 
 
 def main():

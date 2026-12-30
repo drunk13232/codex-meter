@@ -213,6 +213,8 @@ class OrbHost:
                                 data = {}
                     queued = s.sync_queued
                     payload = dict(data, updated=st["updated"], busy=st["busy"] or queued, queued=queued,
+                                   scanStarted=st.get("started",0) if st["busy"] else 0,
+                                   startFailed=st.get("startFailed",False),
                                    refreshSeconds=s.prefs["refresh"], latest=recent.latest(now) if recent else None,
                                    budget=s.prefs.get("budget", 0),
                                    windows=recent.windows(now) if recent else None,

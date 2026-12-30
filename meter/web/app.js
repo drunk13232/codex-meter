@@ -50,7 +50,7 @@ const kinds=['主会话','子代理','自动审核']
 const defaultFilters=()=>({range:'30',from:'',to:'',project:'',model:'',kind:'',archive:''})
 let data,prefs,status,a,filters=defaultFilters(),page='overview',metric='total',step='auto',compare=false
 let sortKey='total',direction=-1,query='',listPage=0,chartPoints=[],previousPoints=[],calendarMonth=iso().slice(0,7)
-let tipTimer,lastFetch=0,lastPoll=0,polling=false,shownDay=iso(),detailId=0,detailParams='',forceNext=false,composing=false
+let tipTimer,lastFetch=0,lastPoll=0,polling=false,shownDay=iso(),detailId=0,detailParams='',forceNext=false,compositionTarget=null
 let splitMode='roles',rankBy='total',lastAnalysis='',openChat=null,chatPage=0,chatRole='',recentMode='chats'
 let actualStep='day',traceFocus=null,traceBase='',traceType='projects',traceMetric='total',traceSort='impact'
 let traceResult,inspection=null,inspectPage=0,eventOrder='latest',traceIndex=0,traceTimeline=[]
@@ -255,7 +255,7 @@ async function poll(force=false){
     if(restarting)return
     if(last&&previous?.instance&&incoming.instance!==previous.instance){
       // A restart from the orb or another window must not discard an open editor.
-      if(!dialog.open&&!composing&&!saving&&!timerBusy&&!orbPending)reconnect()
+      if(!dialog.open&&!editingSearch()&&!saving&&!timerBusy&&!orbPending)reconnect()
       return
     }
     if(incoming.restarting)return
@@ -269,7 +269,7 @@ async function poll(force=false){
     if(!last||prefsChanged)applyTheme()
     if(privacyChanged&&dialog.open)dialog.close()
     if(privacyChanged)clearPrivateViews()
-    const canRefresh=!composing&&!dialog.open&&document.visibilityState==='visible'
+    const canRefresh=!editingSearch()&&!dialog.open&&document.visibilityState==='visible'
     const reportChanged=page==='report'&&(reports.period?.cut&&reports.period.cut!==status.updated||
       previous?.busy&&!status.busy||previous?.error!==status.error)
     const timersChanged=JSON.stringify(timers)!==JSON.stringify(status.timers||[])
@@ -310,7 +310,7 @@ async function poll(force=false){
         }
       }
     }
-    if(rev!==timerRevision||data&&!privacyChanged&&(dialog.open||composing))return
+    if(rev!==timerRevision||data&&!privacyChanged&&(dialog.open||editingSearch()))return
     if(newer){
       data=newer;shownDay=iso();lastFetch=Date.now()
       lastAnalysis=''
@@ -923,7 +923,7 @@ function settings(){
   return `<section class="panel"><div class="panel-head"><h2>显示与刷新</h2></div>
     ${setting('外观','切换浅色、深色或跟随系统',select('theme','外观',[['light','浅色'],['dark','深色'],['system','跟随系统']],prefs.theme))}
     ${setting('数字格式','将鼠标停在数值上可查看完整数字',select('unit','数字格式',[['compact','K / M / B'],['cn','万 / 亿'],['full','完整数字']],prefs.unit))}
-    ${setting('自动刷新','窗口打开后，仅检查变更的日志',select('refresh','自动刷新',refreshOptions,prefs.refresh))}
+    ${setting('自动刷新','增量读取日志，定期核对已有记录',select('refresh','自动刷新',refreshOptions,prefs.refresh))}
     ${setting('重启软件','重新启动本地服务并连接当前面板。保留设置、用量记录和进行中的计量。',action('restart','重启软件','restart'))}
     ${setting('桌面悬浮球',status?.orb?.available?'左键单击圆球或窄条展开小窗。点“精简”可缩短小窗，点用量或额度可换球面指标。双环对应 5 小时和 7 天额度，在“额度”页切换已用或剩余。在“逐笔”页查看最近 5 笔用量，在“走势”页选择时段，均可点“显示到球面”。拖动标题栏可移动，右键选择“返回主界面”。':'请使用包含悬浮球的 Windows 版 EXE。',status?.orb?.available?action('orb',status.orb.active?'关闭悬浮球':'缩小为悬浮球','orb'):'')}
     ${setting('隐私模式','在界面与新导出中隐藏项目路径、会话标题和原始 ID。',action('privacy-setting',prefs.private?'已开启 · 关闭':'开启',prefs.private?'hidden':'eye'))}
@@ -932,7 +932,7 @@ function settings(){
     <section class="panel source"><div class="panel-head"><h2>本机数据源</h2>${action('rebuild','重建索引','sync')}</div>
     <code>${html(data.home)}</code><p class="note">只读扫描 sessions 和 archived_sessions 中的 JSONL 与 Zstandard 压缩日志。会话名称来自 session_index.jsonl。程序只在本机提供面板，索引保存在 EXE 旁的 .meter 目录，不保存对话正文。显示时间采用系统本地时区。</p>
     <div id="diagnostics">${diagnostics()}</div></section>
-    <section class="panel"><div class="panel-head"><h2>统计口径</h2><small>Codex Meter · v1.15.0</small></div>${help()}</section>`
+    <section class="panel"><div class="panel-head"><h2>统计口径</h2><small>Codex Meter · v1.16.0</small></div>${help()}</section>`
 }
 function modal(title,body,cls=''){
   $('#tip').hidden=true
@@ -1299,9 +1299,24 @@ function search(el){
   panel.querySelectorAll(':scope > :not(.panel-head)').forEach(n=>n.remove())
   fresh.querySelectorAll(':scope > :not(.panel-head)').forEach(n=>panel.append(n))
 }
-document.addEventListener('compositionstart',e=>{if(e.target.id==='search')composing=true})
-document.addEventListener('compositionend',e=>{composing=false;search(e.target)})
-document.addEventListener('input',e=>{if(!composing&&!e.isComposing)search(e.target)})
+// The browser can discard a composing input on navigation without delivering
+// compositionend. Protect only the focused editor, never the entire dashboard.
+function editingSearch(){
+  if(!compositionTarget?.isConnected||compositionTarget!==document.activeElement)compositionTarget=null
+  return !!compositionTarget
+}
+document.addEventListener('compositionstart',e=>{if(e.target.id==='search')compositionTarget=e.target})
+document.addEventListener('compositionend',e=>{
+  if(e.target!==compositionTarget)return
+  compositionTarget=null
+  if(e.target.isConnected)search(e.target)
+})
+document.addEventListener('focusout',e=>{
+  if(e.target!==compositionTarget)return
+  compositionTarget=null
+  queueMicrotask(()=>{if(e.target.isConnected&&!editingSearch())search(e.target)})
+})
+document.addEventListener('input',e=>{if(!editingSearch()&&!e.isComposing)search(e.target)})
 document.addEventListener('change',e=>{
   const el=e.target,v=el.value
   if(el.id.startsWith('report-'))return reports.command(el.id,el.type==='checkbox'?el.checked:v).catch(err=>toast(err.message))

@@ -1,5 +1,6 @@
 """Incremental local index. Every file update replaces its rows atomically."""
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import closing
 from hashlib import blake2s
 from heapq import nlargest
 from pathlib import Path
@@ -157,29 +158,35 @@ class Index:
             yield others[(start+i) % len(others)]
 
     def start(self, full=False, background=True):
+        """True if started, False if busy, None if no worker could be started."""
         if not self.lock.acquire(False):
             return False
-        self.status.update(busy=True, error="", changed=0, seconds=0)
+        self.status.update(busy=True, error="", changed=0, seconds=0,
+                           started=round(time()*1000), startFailed=False)
         if background:
-            threading.Thread(target=self._run, args=(full,), daemon=True).start()
+            try:
+                threading.Thread(target=self._run, args=(full,), daemon=True).start()
+            except (OSError, RuntimeError, MemoryError):
+                # No worker exists to run the normal cleanup. Do not strand
+                # later polls, manual refresh or server shutdown behind this lock.
+                self.status.update(busy=False,startFailed=True,error="无法启动日志检查，请稍后重试。")
+                self.lock.release()
+                return None
         else:
             self._run(full)
         return True
 
     def _run(self, full):
-        c = None
         try:
-            c = connect(self.db)
-            c.execute("PRAGMA synchronous=NORMAL")
-            self._sync(c, full)
+            with closing(connect(self.db)) as c:
+                c.execute("PRAGMA synchronous=NORMAL")
+                self._sync(c, full)
         except Exception as exc:
             self.status["error"] = "索引未完成 · " + type(exc).__name__ + " · " + str(exc)[:180]
             if sys.stderr:
                 import traceback
                 traceback.print_exc()
         finally:
-            if c:
-                c.close()
             self.status["busy"] = False
             self.lock.release()
 

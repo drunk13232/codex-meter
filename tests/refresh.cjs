@@ -9,7 +9,7 @@ async function run(){
     const errors=[]
     page.on('pageerror',e=>errors.push(e.message))
     const base='http://127.0.0.1:43999/'
-    let pending=1,version=1,queued=false,requests=0
+    let pending=1,version=1,queued=false,requests=0,total=103
     const date=new Date(),h=date.getFullYear()*1e6+(date.getMonth()+1)*1e4+date.getDate()*100
     const prefs={theme:'light',private:true,refresh:0,budget:0,rates:{},unit:'compact'}
     const status=()=>({busy:!!pending,total:2,done:2,failed:0,updated:Date.now(),version,linking:pending,
@@ -17,7 +17,7 @@ async function run(){
     const payload=()=>({version,private:true,metrics:{pending},errors:[],limits:[],projects:['项目 001'],models:['example-model'],
       chats:pending?{1:['1','',true],2:['2','',false]}:{1:['1','',true]},
       sessions:{1:['1','',0,0,false,1],2:['2','',0,2,false,pending?2:1]},
-      rows:[[1,h,0,100,40,3,1,103,0,1,103,Date.now(),Date.now()],[2,h,0,70,40,5,2,75,0,1,75,Date.now(),Date.now()]]})
+      rows:[[1,h,0,total-3,40,3,1,total,0,1,total,Date.now(),Date.now()],[2,h,0,70,40,5,2,75,0,1,75,Date.now(),Date.now()]]})
     await page.route('**/*',r=>{
       const url=r.request().url()
       assert(url.startsWith(base))
@@ -68,6 +68,21 @@ async function run(){
     await page.waitForTimeout(3000)
     assert.equal(await page.locator('#search').inputValue(),'项目')
     assert.equal(await page.locator('#view .scroll').evaluate(el=>el.scrollLeft),initial)
+    // A route change can detach the editor before it gets compositionend.
+    // A lost event must never block either kind of refresh on another page.
+    await page.locator('#search').evaluate(el=>{
+      el.focus()
+      el.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}))
+    })
+    await click('nav a[href="#overview"]')
+    await page.waitForSelector('.kpi')
+    total=200;version++
+    await page.waitForFunction(()=>document.querySelector('.kpi strong')?.textContent==='275')
+    total=240;version++
+    await click('[data-action=sync]')
+    await page.waitForFunction(()=>document.querySelector('.kpi strong')?.textContent==='315')
+    assert.equal(requests,2)
+    console.log('PASS · interrupted IME on navigation, original panel updated to 275 automatically and 315 after manual refresh')
     assert.deepEqual(errors,[])
     console.log('PASS · queued manual refresh keeps orb controls, migration export guard, live transition, IME composition events and horizontal scroll on refresh')
   }finally{await browser.close()}

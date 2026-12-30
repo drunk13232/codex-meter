@@ -114,7 +114,7 @@ def main():
             orb = api("orb",action="open",marker=secrets.token_hex(16))
             assert orb["active"] and not orb["minimized"]
             original=api("status")
-            assert marker.with_suffix(".version").read_text("ascii")=="1.15.0"
+            assert marker.with_suffix(".version").read_text("ascii")=="1.16.0"
             instance=original["instance"]
             seen={instance}
             for _ in range(2):

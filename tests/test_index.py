@@ -478,6 +478,43 @@ class TestIndex(unittest.TestCase):
                 self.assertEqual(self.index.status["changed"],0)
         self.assertEqual(self.scan(), (4,480))
 
+    def test_failed_worker_does_not_strand_refresh_or_shutdown(self):
+        self.f.write_bytes(record("first",usage(175),usage(175)))
+        with Dashboard(self.home,self.index.db.parent,headless=True) as service:
+            service.prefs["refresh"]=5
+            service.queue_sync()
+            with patch("indexer.threading.Thread.start",side_effect=RuntimeError("unavailable")) as start:
+                service.service_actions()
+                self.assertFalse(service.index.status["busy"] or service.index.lock.locked())
+                self.assertTrue(service.index.status["startFailed"])
+                self.assertIn("稍后重试",service.index.status["error"])
+                self.assertFalse(service.sync_queued)
+                service.service_actions()
+                self.assertEqual(start.call_count,1)
+            service.last_sync-=6
+            service.service_actions()
+            self.assertTrue(service.index.lock.acquire(timeout=5))
+            service.index.lock.release()
+            self.assertFalse(service.index.status["error"])
+            self.assertFalse(service.index.status["startFailed"])
+            self.assertEqual(snapshot(service.index,NOW.date())["today"],175)
+            with patch("indexer.threading.Thread.start",side_effect=OSError):
+                self.assertIsNone(service.sync())
+            self.assertTrue(service.sync())
+            self.assertTrue(service.index.lock.acquire(timeout=5))
+            service.index.lock.release()
+            self.assertFalse(service.index.status["error"])
+
+    def test_close_error_releases_scan_lock(self):
+        self.f.write_bytes(record("first",usage(78),usage(78)))
+        fixture=MagicMock()
+        fixture.close.side_effect=OSError("close failed")
+        with patch("indexer.connect",return_value=fixture), patch.object(self.index,"_sync"), patch("indexer.sys.stderr",None):
+            self.index.start(background=False)
+        self.assertFalse(self.index.status["busy"] or self.index.lock.locked())
+        self.assertIn("close failed",self.index.status["error"])
+        self.assertEqual(self.scan(),(1,78))
+
     def test_busy_manual_refresh_runs_once_after_scan(self):
         with Dashboard(self.home,self.index.db.parent,headless=True) as service:
             service.prefs["refresh"]=0
