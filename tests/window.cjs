@@ -116,7 +116,7 @@ async function main(){
    assert.match(await el('#view').innerText(),/双环.*“额度”页切换已用或剩余/)
    assert.match(await el('#view').innerText(),/逐笔.*最近 5 笔.*“走势”页.*显示到球面/)
    assert.match(await el('#view').innerText(),/精简.*用量或额度/)
-   assert.match(await el('#view').innerText(),/v1\.14\.0/)
+   assert.match(await el('#view').innerText(),/v1\.15\.0/)
    await showOrb('#view '+a('orb'))
    await click('#view '+a('orb'))
    await ready('.actions .orb:not(.active):not(:disabled)')

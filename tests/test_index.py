@@ -18,7 +18,7 @@ from parse import BLOCK, scan_file
 from activity import Measurements, activity
 from ranking import Ranking, PAGE
 from orb import snapshot, OrbHost, RecentUsage
-from server import Dashboard
+from server import APP_VERSION, Dashboard, claim_instance
 
 NOW = datetime.now().astimezone().replace(hour=12, minute=0, second=0, microsecond=0)
 
@@ -44,6 +44,37 @@ def record(response,amount,counter,sec=1,model="test-model"):
 
 
 class TestIndex(unittest.TestCase):
+    @unittest.skipUnless(os.name=="nt","Windows instance lock")
+    def test_upgrade_waits_for_lock_or_reopens_by_choice(self):
+        endpoint=self.index.db.with_suffix(".url")
+        with Dashboard(self.home,self.index.db.parent,headless=True) as service:
+            url=service.url
+        endpoint.write_text(url,"ascii")
+        with self.index.db.with_suffix(".lock").open("a+b") as lock, \
+             patch("server.launch") as launch, patch("server.confirm_switch") as confirm, \
+             patch("msvcrt.locking",side_effect=OSError) as acquire, patch("server.time.sleep") as sleep:
+            confirm.return_value=False
+            self.assertFalse(claim_instance(lock,endpoint,False))
+            launch.assert_called_once_with(url)
+            confirm.assert_called_once_with()
+            endpoint.with_suffix(".version").write_text(APP_VERSION,"ascii")
+            confirm.reset_mock()
+            self.assertFalse(claim_instance(lock,endpoint,False))
+            self.assertEqual(launch.call_count,2)
+            confirm.assert_not_called()
+            endpoint.with_suffix(".version").write_text("1.14.0","ascii")
+            confirm.return_value=True
+            acquire.side_effect=[OSError,OSError,None]
+            self.assertTrue(claim_instance(lock,endpoint,False))
+            self.assertEqual(sleep.call_count,2)
+            self.assertEqual(launch.call_count,2)
+            confirm.assert_called_once_with()
+            acquire.side_effect=OSError
+            with patch("server.time.monotonic",side_effect=[0,1,602]):
+                with self.assertRaisesRegex(RuntimeError,"等待超时"):
+                    claim_instance(lock,endpoint,False)
+            self.assertEqual(endpoint.read_text("ascii"),url)
+
     def test_resume_after_long_pause_then_normal_idle_exit(self):
         with Dashboard(self.home,self.index.db.parent,headless=True) as service:
             service.sync=MagicMock()
@@ -589,6 +620,53 @@ class TestIndex(unittest.TestCase):
         self.assertEqual(self.scan(),(1,2))
         self.f.unlink()
         self.assertEqual(self.scan(),(0,0))
+    def test_same_size_and_time_rewrite_reaches_orb(self):
+        self.f.write_bytes(self.meta + record("abc",usage(123),usage(123)))
+        self.assertEqual(self.scan(),(1,123))
+        before=self.f.stat()
+        def replace(row):
+            self.f.write_bytes(self.meta + row)
+            os.utime(self.f,ns=(before.st_atime_ns,before.st_mtime_ns))
+            self.assertEqual(self.f.stat().st_size,before.st_size)
+        second=record("abc",usage(456),usage(456))
+        replace(second)
+        self.assertEqual(self.scan(),(1,456))
+        self.assertEqual(snapshot(self.index,NOW.date())["today"],456)
+        replace(second[:-2]+b"  ")
+        self.assertEqual(self.scan(),(0,0))
+        self.assertEqual(self.scan(),(0,0))
+        self.assertEqual(self.index.status["changed"],0)
+        replace(second)
+        self.assertEqual(self.scan(),(1,456))
+        self.assertEqual(self.scan(),(1,456))
+        self.assertEqual(self.index.status["changed"],0)
+        with self.f.open("ab") as writer:
+            writer.write(record("def",usage(100),usage(556)))
+        self.assertEqual(self.scan(),(2,556))
+
+    def test_bounded_rotating_log_checks(self):
+        from parse import marker
+        files=[self.root/f"writer-{i}.jsonl" for i in range(25)]
+        for i,f in enumerate(files):
+            f.write_bytes(record("abc",usage(120),usage(120)))
+            os.utime(f,(1000000000+i,1000000000+i))
+        self.assertEqual(self.scan(),(25,3000))
+        with patch("indexer.marker",wraps=marker) as probe:
+            checked=set()
+            for _ in range(5):
+                probe.reset_mock()
+                self.assertEqual(self.scan(),(25,3000))
+                names={call.args[0].name for call in probe.call_args_list}
+                self.assertLessEqual(probe.call_count,12)
+                self.assertTrue(all(str(f) in names for f in files[-8:]))
+                checked.update(names)
+            self.assertEqual(len(checked),len(files))
+        with patch("indexer.marker",side_effect=PermissionError):
+            self.index.start(background=False)
+        self.assertTrue(self.index.status["error"])
+        self.assertEqual(snapshot(self.index,NOW.date())["today"],3000)
+        self.assertEqual(self.scan(),(25,3000))
+
     def test_last_only_reset_null_and_partial_tail(self):
         tail=checkpoint(usage(100),usage(25),8)
         self.f.write_bytes(self.meta+self.ctx+checkpoint(usage(30),usage(20))+checkpoint(usage(30),usage(20))+

@@ -17,6 +17,20 @@ from urllib.request import Request, build_opener, ProxyHandler
 
 def soak(data, current, api, instance):
     """Ten wall-clock minutes without HTTP traffic. Read the index independently."""
+    # Start at a daily total large enough to mask all 100 updates at 2.25B.
+    base=2_250_000_000
+    prior=dict(type="token_usage_record",timestamp=datetime.now().astimezone().isoformat(),
+               payload=dict(response_id="large",model="demo",usage=dict(input_tokens=base)))
+    current.with_name("large.jsonl").write_bytes((json.dumps(prior)+"\n").encode())
+    api("sync",full=False)
+    until=time.monotonic()+10
+    while True:
+        state=api("status")
+        if not state["busy"] and not state["queued"]:
+            break
+        assert time.monotonic()<until
+        time.sleep(.05)
+    assert sum(r[7] for r in api("data")["rows"])==base+260
     api("settings",**dict(api("status")["prefs"],refresh=5))
     started=api("timer",action="start",running=0)["record"][0]
     db=next(data.glob("*.sqlite3"))
@@ -37,9 +51,9 @@ def soak(data, current, api, instance):
             while True:
                 seen=reader.execute("SELECT count(*),sum(total) FROM events").fetchone()
                 delay=time.monotonic()-sent
-                if seen==(2+i,260+120*i):
+                if seen==(3+i,base+260+120*i):
                     break
-                assert delay<13 and seen==(1+i,260+120*(i-1)),(i,seen,delay)
+                assert delay<13 and seen==(2+i,base+260+120*(i-1)),(i,seen,delay)
                 time.sleep(.2)
             delays.append(delay)
             if i%20==0:
@@ -48,7 +62,7 @@ def soak(data, current, api, instance):
         state=api("status")
         assert state["orb"]["active"] and state["instance"]==instance
         assert not state["error"] and not state["failed"] and state["timers"][0]==[started,0]
-        assert sum(r[7] for r in api("data")["rows"])==12260
+        assert sum(r[7] for r in api("data")["rows"])==base+12260
         live=api("live?window="+str(started)+"&version="+str(state["version"]))
         assert sum(r[7] for r in live["rows"])==12000
     print(f"PASS - {time.monotonic()-begin:.1f}s, 100 appends, 12000 new tokens, max delay {max(delays):.2f}s",flush=True)
@@ -100,6 +114,7 @@ def main():
             orb = api("orb",action="open",marker=secrets.token_hex(16))
             assert orb["active"] and not orb["minimized"]
             original=api("status")
+            assert marker.with_suffix(".version").read_text("ascii")=="1.15.0"
             instance=original["instance"]
             seen={instance}
             for _ in range(2):
@@ -157,6 +172,28 @@ def main():
             time.sleep(2.5)
             assert api("status")["orb"]["active"]
             assert api("status")["timers"][0]==stopped
+            # Replace the last response in place, preserving both length and
+            # modification time, then force a normal manual (non-rebuild) scan.
+            old=current.stat()
+            raw=current.read_bytes()
+            corrected=raw.rsplit(b"\n",2)[0]+b"\n"
+            row["payload"]["usage"]=dict(input_tokens=130,cached_input_tokens=45,output_tokens=10,total_tokens=140)
+            row["payload"]["thread_token_usage"]=dict(total_tokens=270)
+            corrected+=(json.dumps(row)+"\n").encode()
+            assert len(corrected)==len(raw)
+            for content,expected in [(corrected,270),(raw,260)]:
+                current.write_bytes(content)
+                os.utime(current,ns=(old.st_atime_ns,old.st_mtime_ns))
+                api("sync",full=False)
+                until=time.monotonic()+10
+                while time.monotonic()<until:
+                    check=api("status")
+                    if not check["busy"] and not check["queued"]:
+                        break
+                    time.sleep(.05)
+                assert check["changed"]==1 and not check["busy"] and not check["queued"]
+                assert check["instance"]==instance and sum(r[7] for r in api("data")["rows"])==expected
+            print("PASS - same size, same mtime, manual scan corrected 260 -> 270 -> 260",flush=True)
             print("PASS - orb kept service alive, open writer automatic 130 then manual 260 twice, same service",flush=True)
             if "--soak" in sys.argv:
                 soak(data,current,api,instance)
@@ -165,7 +202,7 @@ def main():
                 api("orb",action="close")
                 assert not api("status")["orb"]["active"]
                 assert child.wait(timeout=48)==0
-        assert not marker.exists()
+        assert not marker.exists() and not marker.with_suffix(".version").exists()
         assert json.loads((data/"orb.json").read_text("utf-8"))==dock
         print("PASS - closed orb, clean idle exit and endpoint removal")
 

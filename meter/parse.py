@@ -306,6 +306,12 @@ def scan_file(item, cancel=None):
                 stream.close()
         if not packed:
             state["mark"] = marker(raw, state["offset"])
+            # Keep the append checkpoint before an incomplete line, but also
+            # recognize writers that finish that line in place without growing.
+            if state["offset"] < size:
+                state["tail_mark"] = marker(raw, size)
+            else:
+                state.pop("tail_mark", None)
     return state, entries, append
 
 

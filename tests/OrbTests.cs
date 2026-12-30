@@ -52,6 +52,11 @@ static class OrbTests {
                 } while (update.busy);
                 Check(form.CompactPanel && !form.Visible && !update.failed && update.dayDetail.count==4 &&
                       update.Amount(0)==480 && update.Amount(3)==480,"open writer visible on compact panel");
+                Check(form.PanelState.LastCheck.change==480 && form.PanelState.history.Count==2 &&
+                      form.PanelState.StatusLine(update,update.updated/1000)=="已查 · +480","refresh result after queued scan");
+                form.Command(CardAction.Checks);
+                Check(form.PanelState.checks && form.CompactPanel,"inspect updates in compact panel");
+                form.Command(CardAction.Checks);
                 Check(update.latest.Length==4 && update.Amount(Options.Latest)==120 && update.Last.fresh==100 &&
                       update.Last.output==20 && update.Last.cached==0,"latest four response details cross the pipe");
                 form.Command(CardAction.Responses);
@@ -128,6 +133,90 @@ static class OrbTests {
         };
     }
 
+    static void VerifyChecks(string dir, long now, Rectangle disc, Rectangle card) {
+        var ui=new CardState {checks=true,tab=CardAction.Trends};
+        var cfg=new Options();
+        var s=new Stats {updated=(now-150)*1000,today=2249900000,month=12449900000,net=1340000000,
+                         refreshSeconds=30,shortUsed=36,weekUsed=58,dayDetail=new DayDetail {last=(now-8)*1000}};
+        ui.Observe(s);
+        Check(ui.LastCheck.change==null && ui.ChangeLabel(s,cfg,now-150)==null,"no first-snapshot spike");
+        foreach(int amount in new []{34000,0,66000,0}) {
+            s.updated+=30000;
+            s.today+=amount;
+            ui.Observe(s);
+        }
+        Check(ui.LastCheck.today==2250000000L && ui.history.Count==5,"64-bit rolling baseline");
+        s.busy=true;
+        s.updated+=30000;
+        s.today+=12000;
+        s.net+=2000;
+        s.month+=45000;
+        ui.Observe(s);
+        Check(ui.LastCheck.today==2250000000L,"skip intermediate commits");
+        s.busy=false;
+        ui.Observe(s);
+        ui.Observe(s);
+        Check(ui.LastCheck.Difference=="+12,000" && ui.history.Count==5 && ui.history[4].change==34000,
+              "exact difference, bounded history, one row per completed scan");
+        Check(ui.ChangeLabel(s,cfg,now)=="今日 +12K" && ui.ChangeLabel(s,cfg,now+30)==null &&
+              ui.ChangeLabel(s,new Options {showChange=false},now)==null,"transient change with opt-out");
+        Check(ui.ChangeLabel(s,new Options {metric=1},now)=="去缓存 +2K" &&
+              ui.ChangeLabel(s,new Options {metric=2},now)=="本月 +45K","delta follows the face");
+        Check(ui.ChangeLabel(s,new Options {metric=3},now)==null &&
+              ui.ChangeLabel(s,new Options {chart=1},now)==null,"leave other labels intact");
+        s.meterStart=(now-5)*1000;
+        Check(ui.ChangeLabel(s,cfg,now)==null,"timer has priority");
+        s.meterStart=0;
+        foreach (bool strip in new[]{false,true}) {
+            ui.compact=strip;
+            var area=new Rectangle(0,0,card.Width,ui.Height*2);
+            var face=new Rectangle(disc.X,(area.Height-(strip?100:240))/2,240,strip?100:240);
+            Check(ui.Hit(new Point(65,36))==CardAction.Checks && ui.Hit(new Point(88,62))==CardAction.None &&
+                  ui.Bucket(new Point(70,148))<0,"inspection covers prior controls");
+            using (var bitmap=OrbArt.Paint(s,cfg,face,area,now,true,ui))
+            using (var preview=new Bitmap(bitmap.Width+64,bitmap.Height+48))
+            using (var g=Graphics.FromImage(preview)) {
+                g.Clear(Color.FromArgb(239,242,251));
+                g.DrawImageUnscaled(bitmap,32,24);
+                preview.Save(Path.Combine(dir,strip?"orb-checks-small.png":"orb-checks.png"),ImageFormat.Png);
+            }
+            // Both shapes must visibly change even if the center rounds to the same text.
+            foreach(bool cn in new[]{false,true}) {
+                s.unit=cn?"cn":"compact";
+                Check(OrbArt.Compact(s.today,cn)==OrbArt.Compact(ui.history[1].today,cn),"rounded total");
+                var r=new Rectangle(0,0,120,strip?50:120);
+                using(var normal=OrbArt.Paint(s,cfg,r,Rectangle.Empty,now+30,true,ui))
+                using(var changed=OrbArt.Paint(s,cfg,r,Rectangle.Empty,now,true,ui)) {
+                    int pixels=0;
+                    for(int y=0;y<r.Height;y++) for(int x=0;x<r.Width;x++)
+                        if(normal.GetPixel(x,y)!=changed.GetPixel(x,y)) pixels++;
+                    Check(pixels>100,"visible change at billions");
+                }
+            }
+            s.unit="compact";
+        }
+        s.updated+=30000;
+        ui.requested=true;
+        ui.Observe(s);
+        Check(ui.StatusLine(s,now+30)=="已查 · 无变化" && !ui.Confirmed(now+36),"manual completion, no change");
+        s.updated+=30000;
+        s.today-=120;
+        s.failed=true;
+        ui.Observe(s);
+        Check(ui.LastCheck.change==0 && ui.ChangeLabel(s,cfg,now+60)==null,"failure preserves last good total");
+        s.failed=false;
+        ui.Observe(s);
+        Check(ui.LastCheck.Difference=="-120" && ui.ChangeLabel(s,cfg,now+60)==null,"correction without spike");
+        s.updated+=86400000;
+        s.today=11;
+        ui.Observe(s);
+        Check(ui.LastCheck.change==null && ui.history.Count==1,"fresh baseline across midnight");
+        s.updated-=30000;
+        s.today=45;
+        ui.Observe(s);
+        Check(ui.LastCheck.change==null,"reset on clock rollback");
+    }
+
     static int Verify() {
         string dir = Path.GetFullPath("tests/output");
         Directory.CreateDirectory(dir);
@@ -142,7 +231,7 @@ static class OrbTests {
         Check(Options.Load(file).size==1 && Options.Load(file).CardScale==1 && Options.Load(file).chart==-1,"bad size, zoom or range");
         File.WriteAllText(file,"{\"size\":2,\"metric\":1,\"pinned\":false,\"x\":42,\"y\":120}");
         var old=Options.Load(file);
-        Check(!old.Strip && !old.remaining && old.follow && old.Alpha(false)==255 && old.metric==1 &&
+        Check(!old.Strip && !old.remaining && old.follow && old.showChange && old.Alpha(false)==255 && old.metric==1 &&
               old.size==2 && old.x==42 && !old.pinned && old.CardScale==1 && old.chart==-1,"upgrade 1.7 preferences");
         // Invoke menu commands on a hidden form. No system input or window switching.
         string fixture=Directory.CreateDirectory(Path.Combine(dir,"orb-"+Guid.NewGuid().ToString("N"))).FullName;
@@ -173,6 +262,9 @@ static class OrbTests {
             ((ToolStripMenuItem)items[3]).DropDownItems[1].PerformClick();
             var reset=Options.Load(Path.Combine(fixture,"orb.json"));
             Check(reset.metric==1 && reset.chart==-1,"choose center metric to exit chart");
+            foreach (ToolStripItem item in items)
+                if (item.Text=="累计用量显示增量") item.PerformClick();
+            Check(!Options.Load(Path.Combine(fixture,"orb.json")).showChange,"remember change indicator setting");
         }
         string dock=Directory.CreateDirectory(Path.Combine(fixture,"dock")).FullName;
         var mini=Directory.CreateDirectory(Path.Combine(fixture,"mini")).FullName;
@@ -184,6 +276,17 @@ static class OrbTests {
             form.Command(CardAction.Quotas);
             form.Command(CardAction.WeekQuota);
             Check(Options.Load(miniFile).metric==6,"select week on quota tab");
+            form.Command(CardAction.Checks);
+            form.Command(CardAction.Overview);
+            form.Command(CardAction.ShortQuota);
+            Check(form.PanelState.checks && form.CurrentTab==CardAction.Quotas &&
+                  NativeBounds(form)==full && Options.Load(miniFile).metric==6,"no click through the check history");
+            form.Command(CardAction.Compact);
+            Check(form.PanelState.checks && form.CompactPanel,"keep inspection while changing height");
+            form.Command(CardAction.Checks);
+            Check(!form.PanelState.checks && form.CurrentTab==CardAction.Quotas,"return to previous tab");
+            form.Command(CardAction.Compact);
+            Check(NativeBounds(form)==full,"inspection retains placement");
             form.Command(CardAction.Compact);
             var small=NativeBounds(form);
             Check(!form.Visible && form.CompactPanel && small.Height<full.Height,"shorter native compact panel");
@@ -376,7 +479,7 @@ static class OrbTests {
             var c=Placement.At(p,size,scale*setting.CardScale,work,true,smallUi.Height);
             foreach (var action in new [] {CardAction.Compact,CardAction.Refresh,CardAction.Collapse,
                      CardAction.Meter,CardAction.Today,CardAction.RecentFive,CardAction.ShortQuota,CardAction.WeekQuota,
-                     CardAction.Responses}) {
+                     CardAction.Responses,CardAction.Checks}) {
                 var rect=smallUi.Bounds(action);
                 var point=new Point(c.card.Left+(rect.Left+rect.Width/2)*c.card.Width/OrbArt.CardW,
                                     c.card.Top+(rect.Top+rect.Height/2)*c.card.Height/smallUi.Height);
@@ -459,6 +562,7 @@ static class OrbTests {
         Check(s.BudgetBalance=="剩余 102,687,464","month balance");
         var card=new Rectangle(0,0,OrbArt.CardW*2,OrbArt.CardH*2);
         var disc=new Rectangle(card.Right,card.Height/2-OrbArt.Side,OrbArt.Side*2,OrbArt.Side*2);
+        VerifyChecks(dir,now,disc,card);
         ui.tab=CardAction.Overview;
         for (int i=0;i<12;i++) Check(ui.Bucket(new Point(34+i*21,100+CardState.ContentOffset))==i,"hover bar");
         Check(ui.Bucket(new Point(277,140))==-1 && ui.Bucket(new Point(26,129))==-1,"outside chart");
@@ -638,7 +742,7 @@ static class OrbTests {
             }
             preview.Save(Path.Combine(dir,"orb-sizes.png"),ImageFormat.Png);
         }
-        Console.WriteLine("PASS - compact and full panel, quota faces, four trends, chart pin/restore, metric shortcuts, tab memory, dual rings, budget, zoom, drag, collapse, menu, docking, timer and DPI");
+        Console.WriteLine("PASS - visible 2.25B changes, check history, compact and full panel, quota faces, four trends, chart pin/restore, metric shortcuts, tab memory, dual rings, budget, zoom, drag, collapse, menu, docking, timer and DPI");
         return 0;
     }
 }

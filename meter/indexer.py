@@ -1,6 +1,7 @@
 """Incremental local index. Every file update replaces its rows atomically."""
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from hashlib import blake2s
+from heapq import nlargest
 from pathlib import Path
 from time import monotonic, time
 import json
@@ -10,7 +11,7 @@ import sys
 import threading
 import time as clock
 
-from parse import hours, log_key, scan_file, header_links
+from parse import hours, log_key, scan_file, header_links, marker
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS files(
@@ -139,6 +140,21 @@ class Index:
         self.status = dict(busy=False, total=0, done=0, failed=0, duplicates=0, linking=0,
                            updated=0, version=1, error="", bytes=0, changed=0, seconds=0)
         self.cancel = threading.Event()
+        self.probe_cursor = 0
+
+    def _probes(self, unchanged):
+        # At most 24 KiB of log reads per poll. Check the most recent writers
+        # every time and rotate through the rest, including old open sessions.
+        recent = nlargest(8, unchanged, key=lambda key: unchanged[key][2])
+        yield from recent
+        if len(recent) == len(unchanged):
+            return
+        others = [key for key in unchanged if key not in recent]
+        start = self.probe_cursor % len(others)
+        count = min(4, len(others))
+        self.probe_cursor = (start + count) % len(others)
+        for i in range(count):
+            yield others[(start+i) % len(others)]
 
     def start(self, full=False, background=True):
         if not self.lock.acquire(False):
@@ -178,13 +194,26 @@ class Index:
             self.status["error"] = "部分目录或日志无法读取，已保留上次索引。"
         if not found and not (self.root / "sessions").is_dir():
             self.status["error"] = "未找到 Codex 会话目录，请检查 CODEX_HOME。"
-        todo = {}
+        todo, unchanged = {}, {}
         for key, (f, size, mtime) in found.items():
             old = existing.get(key)
             if not full and old and not old["error"] and (
                 old["path"], old["size"], old["mtime"]) == (str(f), size, mtime):
+                if size and f.suffix == ".jsonl":
+                    unchanged[key] = (f, size, mtime, old)
                 continue
             todo[key] = (f, size, mtime, old)
+        for key in self._probes(unchanged):
+            f, size, _, old = unchanged[key]
+            expected, = c.execute("""SELECT CASE WHEN json_extract(state,'$.offset')=size
+                THEN json_extract(state,'$.mark') ELSE json_extract(state,'$.tail_mark') END
+                FROM files WHERE fid=?""", (old["fid"],)).fetchone()
+            try:
+                with f.open("rb", buffering=0) as stream:
+                    if marker(stream, size) != expected:
+                        todo[key] = unchanged[key]
+            except OSError:
+                self.status["error"] = "部分日志无法核对，已保留上次索引。"
         st = self.status
         st.update(total=len(found), done=len(found)-len(todo), failed=0, duplicates=duplicates,
                   bytes=sum(x[1] for x in found.values()), packed=sum(x[0].suffix==".zst" for x in found.values()))

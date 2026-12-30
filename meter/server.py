@@ -25,6 +25,7 @@ from activity import Measurements, activity, now_ms
 from ranking import Ranking
 from orb import OrbHost
 
+APP_VERSION = "1.15.0"
 ASSETS = {"/":"index.html", "/app.js":"app.js", "/stats.js":"stats.js", "/trace.js":"trace.js", "/live.js":"live.js",
           "/measure.js":"measure.js","/digest.js":"digest.js","/poster.js":"poster.js","/reports.js":"reports.js",
           "/ranking.js":"ranking.js",
@@ -395,6 +396,52 @@ def supervise(endpoint, headless):
                 orb = json.loads(restart)["orb"]
 
 
+def confirm_switch():
+    import ctypes
+    return ctypes.windll.user32.MessageBoxW(0,
+        "另一个版本的 Codex Meter 正在运行。要等它退出后启动 v"+APP_VERSION+" 吗？\n\n"
+        "选“是”后，请关闭原来的面板和悬浮球。通常约 3 分钟后会自动打开新版，最多等待 10 分钟。\n"
+        "选“否”继续打开正在运行的版本。", "Codex Meter · 切换版本", 0x24) == 6
+
+
+def claim_instance(lock, endpoint, headless):
+    import msvcrt
+    waiting = False
+    until = time.monotonic()+2
+    while True:
+        lock.seek(0)
+        try:
+            msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
+            return True
+        except OSError:
+            pass
+        try:
+            url = endpoint.read_text("ascii").strip()
+        except (OSError, UnicodeError):
+            url = ""
+        if re.fullmatch(r"http://127\.0\.0\.1:\d{1,5}/#[\w-]{43}",url):
+            if headless:
+                if sys.stdout:
+                    print(url,flush=True)
+                return False
+            try:
+                same = endpoint.with_suffix(".version").read_text("ascii")==APP_VERSION
+            except (OSError, UnicodeError):
+                same = False  # Versions before 1.15 have no version marker.
+            if same or (not waiting and not confirm_switch()):
+                launch(url)
+                return False
+            if not waiting:
+                # Never terminate the other process or ping its idle timer.
+                waiting = True
+                until = time.monotonic()+600
+        if time.monotonic()>=until:
+            if waiting:
+                raise RuntimeError("等待超时。请关闭原来的面板和悬浮球，稍后重新运行新版。")
+            raise RuntimeError("已有实例正在启动，请稍后重试。")
+        time.sleep(1 if waiting else .1)
+
+
 def run():
     parser = argparse.ArgumentParser()
     parser.add_argument("--headless",action="store_true")
@@ -406,28 +453,16 @@ def run():
     db = database(root, data)
     lock = (db.with_suffix(".lock")).open("a+b")
     endpoint = db.with_suffix(".url")
-    if os.name == "nt":
-        import msvcrt
-        lock.seek(0)
+    with lock:
+        if os.name=="nt" and not claim_instance(lock,endpoint,args.headless):
+            return
+        version = endpoint.with_suffix(".version")
         try:
-            msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
-        except OSError:
-            for _ in range(20):
-                if endpoint.is_file():
-                    url = endpoint.read_text("ascii").strip()
-                    if re.fullmatch(r"http://127\.0\.0\.1:\d{1,5}/#[\w-]{43}",url):
-                        if not args.headless:
-                            launch(url)
-                        elif sys.stdout:
-                            print(url, flush=True)
-                        return
-                time.sleep(.1)
-            raise RuntimeError("已有实例正在启动，请稍后重试。")
-    try:
-        supervise(endpoint,args.headless)
-    finally:
-        endpoint.unlink(missing_ok=True)
-        lock.close()
+            version.write_text(APP_VERSION,encoding="ascii")
+            supervise(endpoint,args.headless)
+        finally:
+            endpoint.unlink(missing_ok=True)
+            version.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
