@@ -24,6 +24,7 @@ static class OrbTests {
     static int Main(string[] args) {
         try {
             if (Array.IndexOf(args,"--refresh-test")>=0) return RefreshTest();
+            if (Array.IndexOf(args,"--comparison-test")>=0) return ComparisonTest();
             return Array.IndexOf(args,"--pipe-test")>=0 ? PipeTest() : Verify();
         }
         catch (Exception ex) {
@@ -78,6 +79,53 @@ static class OrbTests {
         return 0;
     }
 
+    static int ComparisonTest() {
+        var json=new JavaScriptSerializer();
+        using (var form=new OrbForm(true,Environment.GetEnvironmentVariable("METER_DATA"))) {
+            Func<Stats> read=delegate {
+                var frame=json.Deserialize<Stats>(Console.ReadLine());
+                form.Apply(frame);
+                return frame;
+            };
+            Console.WriteLine("init");
+            var first=read();
+            form.TogglePanel();
+            form.Command(CardAction.Tasks);
+            read();
+            form.Command(CardAction.Compare);
+            var s=read();
+            Check(!form.Visible && s.meterTotal==120 && s.meterBase.total==300,"open native comparison");
+            for (int i=1;i<=12;i++) {
+                if (i==4 || i==10) {
+                    form.Command(CardAction.SwapTasks);
+                    s=read();
+                }
+                if (i==3 || i==8) form.Command(CardAction.Compact);
+                long prior=s.updated;
+                form.Command(CardAction.Refresh);
+                do {
+                    s=read();
+                    if (!s.busy && s.updated!=prior) break;
+                    System.Threading.Thread.Sleep(70);
+                    Console.WriteLine("tick");
+                } while (true);
+                bool swapped=i>=4 && i<10;
+                var active=swapped?s.meterBase:s.meterDetail;
+                var other=swapped?s.meterDetail:s.meterBase;
+                Check(s.Running && s.meterStart==first.meterStart && !s.failed && s.meterChange==120 &&
+                      form.PanelState.taskReady && form.PanelState.Comparing && other.total==300 &&
+                      active.total==120*(i+1) && active.total==s.meterTotal && active.count==i+1,
+                      "live task, reference and delta on native refresh "+i);
+            }
+            form.Command(CardAction.Collapse);
+            s=read();
+            Check(s.meterDetail==null && s.meterBase==null && s.meterTotal==1560 && s.Running,
+                  "collapse releases both queries and keeps the live meter");
+            form.Close();
+        }
+        return 0;
+    }
+
     // Paired with tests/orb_bridge.py. Drive the native card's ordinary command
     // handler through redirected standard streams, without injecting OS input.
     static int PipeTest() {
@@ -111,6 +159,68 @@ static class OrbTests {
             Check(!options.ShowingChart(s) && options.chart==3,"timer overrides saved chart");
             form.Command(CardAction.Compact);
             Check(form.CompactPanel && form.CurrentTab==CardAction.Quotas,"compact during measurement");
+            form.Command(CardAction.Tasks);
+            form.Apply(s=read());
+            Check(form.PanelState.tasks && s.meterDetail.total==130 && s.meterDetail.count==2 &&
+                  s.meterDetail.peak==100 && s.meterStarts.Length==4,"live measurement detail");
+            form.Command(CardAction.Compare);
+            form.Apply(s=read());
+            Check(form.PanelState.Comparing && form.PanelState.taskReady && form.CompactPanel &&
+                  s.meterBase.total==999 && s.meterDetail.total==130 && s.meterSameScope,
+                  "compare latest and prior through the actual pipe");
+            form.Command(CardAction.Meter,s.TimerCommand());
+            form.Command(CardAction.CompareNet);
+            form.Command(CardAction.OlderTask);
+            Check(!form.PanelState.taskReady && form.PanelState.Bounds(CardAction.OlderTask).IsEmpty,
+                  "cannot double-advance before the new reference arrives");
+            form.Command(CardAction.OlderTask);
+            form.Apply(s=read());
+            Check(s.meterBase.total==0 && s.meterBase.count==0 && !s.meterBase.focused &&
+                  s.meterDetail.total==130 && form.PanelState.BaseIndex==2,"no responses in comparison task");
+            form.Command(CardAction.OlderTask);
+            form.Apply(s=read());
+            Check(s.meterBase.total==null && s.meterBase.focused && !s.meterSameScope &&
+                  form.PanelState.BaseIndex==3 && form.PanelState.taskReady &&
+                  form.PanelState.Bounds(CardAction.OlderTask).IsEmpty,"unmatched reference is not zero or global usage");
+            form.Command(CardAction.Compact);
+            Check(!form.CompactPanel && form.PanelState.compareMetric==CardAction.CompareNet &&
+                  form.PanelState.Bounds(CardAction.Meter).IsEmpty,"comparison survives resize without timer control");
+            form.Command(CardAction.ComparePace);
+            form.Command(CardAction.NewerTask);
+            form.Apply(read());
+            form.Command(CardAction.NewerTask);
+            form.Apply(s=read());
+            Check(s.meterBase.total==999 && s.meterDetail.total==130 &&
+                  form.PanelState.Bounds(CardAction.NewerTask).IsEmpty,"skip self at newer boundary");
+            form.Command(CardAction.SwapTasks);
+            form.Apply(s=read());
+            Check(form.PanelState.compareMetric==CardAction.ComparePace && s.meterBase.total==130 &&
+                  s.meterDetail.total==999 && s.meterTotal==130 && s.Running,"swap without stopping timer");
+            form.Command(CardAction.Checks);
+            form.Apply(s=read());
+            Check(!form.PanelState.Comparing && form.PanelState.Historical && s.meterDetail.total==999 &&
+                  s.meterBase==null,"back to selected task detail");
+            form.Command(CardAction.CurrentTask);
+            form.Apply(s=read());
+            form.Command(CardAction.Compact);
+            form.Command(CardAction.OlderTask);
+            form.Apply(s=read());
+            Check(s.meterDetail.total==999 && s.meterTotal==130 && s.Running &&
+                  form.PanelState.Historical && form.PanelState.Bounds(CardAction.Meter).IsEmpty,
+                  "review without changing the current measurement");
+            form.Command(CardAction.Meter,s.TimerCommand());
+            form.Command(CardAction.NewerTask);
+            form.Apply(s=read());
+            Check(s.meterDetail.total==130 && s.Running && !form.PanelState.Historical,"back to live");
+            form.Command(CardAction.OlderTask);
+            form.Apply(read());
+            form.Command(CardAction.CurrentTask);
+            form.Apply(s=read());
+            Check(s.meterDetail.total==130 && s.Running,"return to latest shortcut");
+            form.Command(CardAction.Checks);
+            form.Apply(s=read());
+            Check(!form.PanelState.tasks && !form.PanelState.checks && s.meterDetail==null &&
+                  s.meterStarts==null && form.CurrentTab==CardAction.Quotas,"resume prior tab");
             form.Command(CardAction.Refresh);
             s=read();
             Check(s.Running && s.busy && s.queued && s.meterReply==null,"refresh after double submit");
@@ -121,7 +231,16 @@ static class OrbTests {
             Check(!s.Running && s.meterReply=="ok" && s.meterTotal==130,"completed frame");
             form.Apply(s);
             Check(options.ShowingChart(s) && s.Window(options.chart).Total()==1129,"return to all-project chart");
+            form.Command(CardAction.Tasks);
+            form.Apply(s=read());
+            Check(s.meterDetail.end==s.meterEnd && s.meterDetail.total==130,"finished interval");
+            form.Command(CardAction.Compare);
+            form.Apply(s=read());
+            Check(form.PanelState.Comparing && s.meterBase.total==999,"compare after stop");
             form.Command(CardAction.Collapse);
+            form.Apply(s=read());
+            Check(!form.PanelState.tasks && !form.PanelState.Comparing && s.meterDetail==null &&
+                  s.meterBase==null,"collapse ends inspection");
             form.PopulateMenu();
             var restart=form.ContextMenuStrip.Items[form.ContextMenuStrip.Items.Count-2];
             Check(restart.Text=="重启软件" && restart.Enabled,"native restart menu");
@@ -139,6 +258,140 @@ static class OrbTests {
             new UsageWindow {minutes=60,previous=227000,bars=new long[]{19012,32870,0,1115,26000,58481,15500,3080,5900,42000,32728,22340}},
             new UsageWindow {minutes=300,previous=580000,bars=new long[]{4000,2000,43200,19000,61000,81000,0,20000,112000,75000,123000,29000,52997,103061,102968}}
         };
+    }
+
+    static void VerifyComparison(string dir, long now, Stats s, MeterDetail live, MeterDetail previous) {
+        var ui=new CardState {tasks=true,taskStart=live.start,compareStart=previous.start};
+        var cfg=new Options {follow=true};
+        s.meterDetail=live;
+        s.meterBase=previous;
+        ui.Observe(s);
+        Check(ui.Comparing && ui.taskReady && ui.TaskIndex==0 && ui.BaseIndex==1 &&
+              ui.TaskTarget(CardAction.NewerTask)<0 && ui.TaskTarget(CardAction.OlderTask)==s.meterStarts[2],
+              "skip primary and keep task identities");
+        Check(live.CompareValue(CardAction.CompareNet,now)==28152 &&
+              previous.CompareValue(CardAction.CompareNet,now)==47360 &&
+              previous.CompareValue(CardAction.ComparePace,now)==47360m*60000/1102000 &&
+              live.CompareValue(CardAction.ComparePace,now)==28152m*60/838,
+              "uncached input plus output and rate including idle time");
+        Check(OrbArt.PairChange(0,100)=="−100%" && OrbArt.PairChange(300,100)=="+200%" &&
+              OrbArt.PairChange(1000001,1000000)=="+<0.01%" && OrbArt.PairChange(100,0)=="对照为 0",
+              "exact relative signs and zero baseline");
+        var zero=new MeterDetail {start=live.start,total=100,cached=100,count=1,end=live.start+59999};
+        Check(zero.CompareValue(CardAction.CompareNet,now)==0 && zero.CompareValue(CardAction.ComparePace,now)==null &&
+              new MeterDetail {total=0}.CompareValue(CardAction.CompareTotal,now)==null &&
+              new MeterDetail {focused=true}.CompareValue(CardAction.CompareTotal,now)==null,"real zero vs unavailable");
+        foreach (bool mini in new[]{false,true}) {
+            ui.compact=mini;
+            ui.compareMetric=mini?CardAction.ComparePace:CardAction.CompareNet;
+            int y=ui.Height-40;
+            Check(ui.Hit(new Point(48,y))==CardAction.CompareTotal && ui.Hit(new Point(122,y))==CardAction.CompareNet &&
+                  ui.Hit(new Point(180,y))==CardAction.ComparePace && ui.Hit(new Point(250,y))==CardAction.SwapTasks &&
+                  ui.Bounds(CardAction.CurrentTask).IsEmpty && ui.Bounds(CardAction.Meter).IsEmpty &&
+                  ui.Bounds(CardAction.Tasks).IsEmpty && ui.Bounds(CardAction.Compare).IsEmpty &&
+                  ui.Hit(new Point(108,109))==CardAction.None,"comparison controls cover both panel sizes");
+            var area=new Rectangle(0,0,OrbArt.CardW*2,ui.Height*2);
+            var face=new Rectangle(area.Right,(area.Height-(mini?100:240))/2,240,mini?100:240);
+            using (var bitmap=OrbArt.Paint(s,cfg,face,area,now,true,ui))
+            using (var preview=new Bitmap(bitmap.Width+64,bitmap.Height+48))
+            using (var g=Graphics.FromImage(preview)) {
+                g.Clear(Color.FromArgb(239,242,251));
+                g.DrawImageUnscaled(bitmap,32,24);
+                preview.Save(Path.Combine(dir,mini?"orb-compare-small.png":"orb-compare.png"),ImageFormat.Png);
+            }
+        }
+        var original=s.meterStarts;
+        var extra=new Stats {meterStart=now*1000,meterStarts=new[]{now*1000,live.start,previous.start,original[2]},
+                             meterDetail=live,meterBase=previous};
+        ui.Observe(extra);
+        Check(ui.taskReady && ui.TaskIndex==1 && ui.BaseIndex==2 && ui.TaskTarget(CardAction.NewerTask)==extra.meterStart,
+              "new timer does not replace either side");
+        extra.meterBase=live;
+        ui.Observe(extra);
+        Check(!ui.taskReady && ui.Bounds(CardAction.SwapTasks).IsEmpty,"ignore a mismatched reference frame");
+        extra.meterStarts=new[]{now*1000,live.start};
+        extra.meterBase=null;
+        extra.meterDetail=new MeterDetail {start=now*1000};
+        ui.Observe(extra);
+        Check(!ui.Comparing && !ui.Historical && ui.taskReady && ui.notice!=null,"loss of reference returns to latest");
+        s.meterBase=null;
+    }
+
+    static void VerifyTasks(string dir, long now, Rectangle disc, Rectangle card) {
+        Check(MeterDetail.Rate(100,0,59999)==null && MeterDetail.Rate(100,0,60000)==100 &&
+              MeterDetail.Rate(99,0,120000)==50 && MeterDetail.Rate(99,100,0)==null,"measurement rate");
+        long current=(now-838)*1000, prior=(now-4020)*1000, oldest=(now-9900)*1000;
+        var live=new MeterDetail {start=current,total=86174,fresh=19922,cached=58022,output=8230,
+                                  reasoning=5164,count=7,peak=21360};
+        var previous=new MeterDetail {start=prior,end=prior+1102000,focused=true,total=152480,
+                                      fresh=34560,cached=105120,output=12800,reasoning=6412,count=14,peak=27140};
+        var s=new Stats {updated=now*1000,meterStart=current,meterTotal=live.total,shortUsed=36,weekUsed=58,
+                         meterStarts=new[]{current,prior,oldest}};
+        var ui=new CardState {tasks=true,tab=CardAction.Trends};
+        var cfg=new Options {follow=true};
+        foreach (bool mini in new[]{false,true}) {
+            ui.compact=mini;
+            ui.taskStart=mini?0:prior;
+            s.meterDetail=mini?live:previous;
+            ui.Observe(s);
+            Check(ui.Task(s)==s.meterDetail && ui.TaskIndex==(mini?0:1) &&
+                  ui.TaskTarget(CardAction.OlderTask)==(mini?prior:oldest) &&
+                  ui.TaskTarget(CardAction.NewerTask)==(mini?-1:0),"history page selection");
+            Check(ui.Hit(new Point(90,ui.Height-41))==CardAction.Tasks &&
+                  ui.Hit(new Point(217,ui.Height-38))==(mini?CardAction.Meter:CardAction.CurrentTask) &&
+                  ui.Hit(new Point(90,114))==CardAction.None && ui.Bucket(new Point(90,144))<0,
+                  "no underlying clicks in task details");
+            var area=new Rectangle(0,0,card.Width,ui.Height*2);
+            var face=new Rectangle(disc.X,(area.Height-(mini?100:240))/2,240,mini?100:240);
+            using (var bitmap=OrbArt.Paint(s,cfg,face,area,now,true,ui))
+            using (var preview=new Bitmap(bitmap.Width+64,bitmap.Height+48))
+            using (var g=Graphics.FromImage(preview)) {
+                g.Clear(Color.FromArgb(239,242,251));
+                g.DrawImageUnscaled(bitmap,32,24);
+                preview.Save(Path.Combine(dir,mini?"orb-task-small.png":"orb-tasks.png"),ImageFormat.Png);
+            }
+            face.Location=Point.Empty;
+            ui.hovering=false;
+            using (var normal=OrbArt.Paint(s,cfg,face,Rectangle.Empty,now,true,ui)) {
+                ui.hovering=true;
+                using (var exact=OrbArt.Paint(s,cfg,face,Rectangle.Empty,now,true,ui)) {
+                    int pixels=0;
+                    for (int y=0;y<face.Height;y++) for (int x=0;x<face.Width;x++)
+                        if (normal.GetPixel(x,y)!=exact.GetPixel(x,y)) pixels++;
+                    Check(pixels>100,"hover reveals live meter digits");
+                    exact.Save(Path.Combine(dir,mini?"orb-task-strip.png":"orb-task-hover.png"),ImageFormat.Png);
+                }
+            }
+            ui.hovering=false;
+            s.meterChange=12000;
+            Check(ui.ChangeLabel(s,cfg,now)=="13:58 +12K" &&
+                  ui.ChangeLabel(s,new Options {chart=1,follow=true},now)=="13:58 +12K" &&
+                  ui.ChangeLabel(s,new Options {follow=false},now)==null &&
+                  ui.ChangeLabel(s,new Options {showChange=false},now)==null &&
+                  ui.ChangeLabel(s,cfg,now+30)==null,"running task delta and duration");
+            using (var shown=OrbArt.Paint(s,cfg,face,Rectangle.Empty,now,true,ui))
+                shown.Save(Path.Combine(dir,mini?"orb-task-delta-strip.png":"orb-task-delta.png"),ImageFormat.Png);
+            s.meterChange=null;
+        }
+        VerifyComparison(dir,now,s,live,previous);
+        ui.taskStart=prior;
+        Check(ui.Task(s)==null,"no stale detail while changing pages");
+        s.meterDetail=previous;
+        s.meterStart=now*1000;
+        s.meterStarts=new[]{s.meterStart,current,prior,oldest};
+        ui.Observe(s);
+        Check(ui.Task(s)==previous && ui.TaskIndex==2 &&
+              ui.TaskTarget(CardAction.NewerTask)==current,"selection is stable on insert");
+        s.meterStarts=new[]{s.meterStart,current};
+        ui.Observe(s);
+        Check(!ui.Historical && ui.Task(s)==null && !ui.taskReady,"eviction drops prior detail");
+        foreach (var state in new[]{new Stats(),new Stats {meterIssue=true},new Stats {failed=true,meterStart=1},
+                                   new Stats {meterStart=1,meterStarts=new long[]{1},
+                                              meterDetail=new MeterDetail {start=1,focused=true}}}) {
+            ui.Observe(state);
+            using (var bitmap=OrbArt.Paint(state,cfg,disc,card,now,true,ui))
+                Check(ui.TaskTarget(CardAction.OlderTask)<0,"empty, unavailable or unresolved measurement");
+        }
     }
 
     static void VerifyChecks(string dir, long now, Rectangle disc, Rectangle card) {
@@ -278,7 +531,7 @@ static class OrbTests {
             var reset=Options.Load(Path.Combine(fixture,"orb.json"));
             Check(reset.metric==1 && reset.chart==-1,"choose center metric to exit chart");
             foreach (ToolStripItem item in items)
-                if (item.Text=="累计用量显示增量") item.PerformClick();
+                if (item.Text=="累计和计量显示增量") item.PerformClick();
             Check(!Options.Load(Path.Combine(fixture,"orb.json")).showChange,"remember change indicator setting");
             foreach (ToolStripItem item in items)
                 if (item.Text=="悬停查看精确用量") item.PerformClick();
@@ -524,7 +777,7 @@ static class OrbTests {
             var c=Placement.At(p,size,scale*setting.CardScale,work,true,smallUi.Height);
             foreach (var action in new [] {CardAction.Compact,CardAction.Refresh,CardAction.Collapse,
                      CardAction.Meter,CardAction.Today,CardAction.RecentFive,CardAction.ShortQuota,CardAction.WeekQuota,
-                     CardAction.Responses,CardAction.Checks}) {
+                     CardAction.Responses,CardAction.Checks,CardAction.Tasks}) {
                 var rect=smallUi.Bounds(action);
                 var point=new Point(c.card.Left+(rect.Left+rect.Width/2)*c.card.Width/OrbArt.CardW,
                                     c.card.Top+(rect.Top+rect.Height/2)*c.card.Height/smallUi.Height);
@@ -536,6 +789,10 @@ static class OrbTests {
                   "compact placement anchored and visible");
             Check(a.card.IsEmpty && !b.card.IsEmpty,"hover");
             for (int i=1;i<CardState.Buttons.Length;i++) {
+                ui.tasks=ui.taskReady=i>=(int)CardAction.OlderTask && i<=(int)CardAction.ComparePace;
+                ui.starts=new long[]{3000,2000,1000};
+                ui.taskStart=ui.tasks?2000:0;
+                ui.compareStart=i>=(int)CardAction.SwapTasks && i<=(int)CardAction.ComparePace ? 1000 : 0;
                 ui.review=i==(int)CardAction.ResumeLatest ? ui.Prior(CardAction.PriorOne) : null;
                 ui.tab=i==(int)CardAction.ShowLatest || (i>=(int)CardAction.PriorOne && i<=(int)CardAction.ResumeLatest) ? CardAction.Responses :
                        i==(int)CardAction.FlipQuota ? CardAction.Quotas : i>=(int)CardAction.Today ?
@@ -610,6 +867,7 @@ static class OrbTests {
         var card=new Rectangle(0,0,OrbArt.CardW*2,OrbArt.CardH*2);
         var disc=new Rectangle(card.Right,card.Height/2-OrbArt.Side,OrbArt.Side*2,OrbArt.Side*2);
         VerifyChecks(dir,now,disc,card);
+        VerifyTasks(dir,now,disc,card);
         ui.tab=CardAction.Overview;
         for (int i=0;i<12;i++) Check(ui.Bucket(new Point(34+i*21,100+CardState.ContentOffset))==i,"hover bar");
         Check(ui.Bucket(new Point(277,140))==-1 && ui.Bucket(new Point(26,129))==-1,"outside chart");
@@ -824,7 +1082,7 @@ static class OrbTests {
             }
             preview.Save(Path.Combine(dir,"orb-sizes.png"),ImageFormat.Png);
         }
-        Console.WriteLine("PASS - exact hover, response review, visible 2.25B changes, check history, compact and full panel, quota faces, four trends, chart pin/restore, metric shortcuts, tab memory, dual rings, budget, zoom, drag, collapse, menu, docking, timer and DPI");
+        Console.WriteLine("PASS - task comparisons, exact hover, response review, visible 2.25B changes, check history, compact and full panel, quota faces, four trends, chart pin/restore, metric shortcuts, tab memory, dual rings, budget, zoom, drag, collapse, menu, docking, timer and DPI");
         return 0;
     }
 }

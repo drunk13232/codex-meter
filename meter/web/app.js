@@ -925,14 +925,14 @@ function settings(){
     ${setting('数字格式','将鼠标停在数值上可查看完整数字',select('unit','数字格式',[['compact','K / M / B'],['cn','万 / 亿'],['full','完整数字']],prefs.unit))}
     ${setting('自动刷新','增量读取日志，定期核对已有记录',select('refresh','自动刷新',refreshOptions,prefs.refresh))}
     ${setting('重启软件','重新启动本地服务并连接当前面板。保留设置、用量记录和进行中的计量。',action('restart','重启软件','restart'))}
-    ${setting('桌面悬浮球',status?.orb?.available?'左键单击圆球或窄条展开小窗。点“精简”可缩短小窗，点用量或额度可换球面指标。双环对应 5 小时和 7 天额度，在“额度”页切换已用或剩余。在“逐笔”页查看最近 5 笔用量，在“走势”页选择时段，均可点“显示到球面”。拖动标题栏可移动，右键选择“返回主界面”。':'请使用包含悬浮球的 Windows 版 EXE。',status?.orb?.available?action('orb',status.orb.active?'关闭悬浮球':'缩小为悬浮球','orb'):'')}
+    ${setting('桌面悬浮球',status?.orb?.available?'左键单击圆球或窄条展开小窗。点左下角计量区查看详情，有两段记录就能点“对比”核对用量和每分钟消耗。点“精简”可缩短小窗，点用量或额度可换球面指标。双环对应 5 小时和 7 天额度，在“额度”页切换已用或剩余。“逐笔”页可查最近 5 笔用量，“走势”页可选时段，两页均可点“显示到球面”。拖动标题栏可移动，右键选择“返回主界面”。':'请使用包含悬浮球的 Windows 版 EXE。',status?.orb?.available?action('orb',status.orb.active?'关闭悬浮球':'缩小为悬浮球','orb'):'')}
     ${setting('隐私模式','在界面与新导出中隐藏项目路径、会话标题和原始 ID。',action('privacy-setting',prefs.private?'已开启 · 关闭':'开启',prefs.private?'hidden':'eye'))}
     ${setting('费用估算','按模型自定义每百万 Token 的美元单价',action('prices','管理单价','coin'))}
     </section>
     <section class="panel source"><div class="panel-head"><h2>本机数据源</h2>${action('rebuild','重建索引','sync')}</div>
     <code>${html(data.home)}</code><p class="note">只读扫描 sessions 和 archived_sessions 中的 JSONL 与 Zstandard 压缩日志。会话名称来自 session_index.jsonl。程序只在本机提供面板，索引保存在 EXE 旁的 .meter 目录，不保存对话正文。显示时间采用系统本地时区。</p>
     <div id="diagnostics">${diagnostics()}</div></section>
-    <section class="panel"><div class="panel-head"><h2>统计口径</h2><small>Codex Meter · v1.16.0</small></div>${help()}</section>`
+    <section class="panel"><div class="panel-head"><h2>统计口径</h2><small>Codex Meter · v1.18.0</small></div>${help()}</section>`
 }
 function modal(title,body,cls=''){
   $('#tip').hidden=true

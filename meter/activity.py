@@ -130,7 +130,7 @@ GROUP BY fid,bucket,model
 """
 
 
-def activity(index, start, end):
+def activity_rows(c, start, end):
     """Bound chart density, including for measurements spanning multiple days."""
     if not 0 < start < end <= 32503680000000:
         raise ValueError("invalid activity window")
@@ -138,6 +138,11 @@ def activity(index, start, end):
     step = 1000 * next((s for s in (1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800,
                                    3600, 7200, 10800, 21600, 43200, 86400) if s >= seconds),
                        ((seconds+86399)//86400)*86400)
+    return step, c.execute(QUERY, dict(start=start,end=end,step=step))
+
+
+def activity(index, start, end):
     with closing(connect(index.db)) as c:
-        rows = [list(r) for r in c.execute(QUERY, dict(start=start,end=end,step=step))]
+        step, result = activity_rows(c,start,end)
+        rows = [list(r) for r in result]
     return dict(start=start, end=end, step=step, rows=rows)

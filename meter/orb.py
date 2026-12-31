@@ -12,7 +12,7 @@ import sqlite3
 import subprocess
 import threading
 
-from activity import now_ms
+from activity import activity_rows, now_ms
 from indexer import connect
 from report import _metadata, conversations
 
@@ -22,9 +22,11 @@ class RecentUsage:
     WINDOWS = ((5, 10), (15, 15), (60, 12), (300, 15))  # minutes, bars
     LOOKBACK = 2 * max(minutes for minutes, _ in WINDOWS) * 60_000
 
-    def __init__(self, now, timer=()):
+    def __init__(self, now, timer=(), inspected=(), reference=()):
         self.since = now
         self.timer = timer
+        self.inspected = inspected
+        self.reference = reference
         self.times = array("q")
         self.sums = array("q", [0])
         self.responses = deque(maxlen=5)
@@ -65,17 +67,11 @@ class RecentUsage:
         return now < self.since or bisect_left(self.times, now) != bisect_left(self.times, self.since)
 
 
-def measured_usage(db, timer, now, records, sessions, pending):
-    """Calculate the latest measurement within the same snapshot as the orb."""
-    start, end, *selection = timer
-    allowed = None
-    if selection:
-        if pending:
-            return None
-        chats = conversations(records, sessions, {}, True)
-        allowed = {fid for fid, group in sessions.items() if chats[group[-1]][3]==selection[0]}
-        if not allowed:
-            return None  # Never substitute global usage for a missing chat.
+def measured_usage(db, timer, now, allowed):
+    """Keep the ordinary collapsed face inexpensive for long measurements."""
+    start, end = timer[:2]
+    if allowed is not None and not allowed:
+        return None
     stop = end or max(start+1, now)
     total = 0
     # Entire sessions use their hourly sums. Only split sessions need a
@@ -92,17 +88,46 @@ def measured_usage(db, timer, now, records, sessions, pending):
     return total
 
 
-def snapshot(index, today, recent=None):
+def measurement_detail(db, timer, now, allowed):
+    """Only the requested interval leaves the database, without any identifiers."""
+    start, end = timer[:2]
+    detail = dict(start=start,end=end,focused=len(timer)>2)
+    if allowed is not None and not allowed:
+        return dict(detail,total=None)  # Missing chat or incomplete association.
+    _, rows = activity_rows(db,start,end or max(start+1,now))
+    total = fresh = cached = output = reasoning = count = peak = 0
+    for fid, _, _, inp, cache, out, reason, amount, _, n, high, _, _ in rows:
+        if allowed is not None and fid not in allowed:
+            continue
+        total += amount
+        fresh += max(0,inp-cache)
+        cached += cache
+        output += out
+        reasoning += reason
+        count += n
+        peak = max(peak,high)
+    return dict(detail,total=total,fresh=fresh,cached=cached,output=output,
+                reasoning=reasoning,count=count,peak=peak)
+
+
+def snapshot(index, today, recent=None, *, series=None):
     """Match the dashboard's local calendar and per-hour uncached input clamp."""
     first = int(today.replace(day=1).strftime("%Y%m%d")) * 100
     start = int(today.strftime("%Y%m%d")) * 100
     latest, records, sessions = {}, {}, {}
     timer = recent.timer if recent else ()
+    inspected = recent.inspected if recent else ()
+    reference = recent.reference if recent else ()
+    needs_groups = any(len(entry)>2 for entry in (timer,inspected,reference))
     pending = False
     measured = None
     with closing(connect(index.db)) as db:
         db.execute("BEGIN")
-        if recent is not None:
+        if series is not None:
+            # Page changes do not alter the rolling windows. Reuse only the
+            # same revision's immutable series, never stale task aggregates.
+            recent.times, recent.sums, recent.responses = series.times, series.sums, series.responses
+        elif recent is not None:
             recent.load(db)
         month, total, fresh, inp, cached, out, reason, count, active, peak, last = db.execute("""
             SELECT sum(total), sum(total) FILTER (WHERE hour>=?1),
@@ -114,7 +139,7 @@ def snapshot(index, today, recent=None):
             FROM hours WHERE hour>=?2 AND hour<?3""", (start, first, start+100)).fetchone()
         for fid, name, raw, file_count in db.execute("SELECT fid,name,state,count FROM files ORDER BY fid"):
             state = _metadata(raw)
-            if len(timer)>2:
+            if needs_groups:
                 records[fid] = (state.get("sid") or name,state.get("sub"),state.get("links", ("","")))
                 if file_count:
                     sessions[fid] = []
@@ -123,20 +148,68 @@ def snapshot(index, today, recent=None):
             limit = state.get("limits", {}).get("codex")
             if limit and limit["at"] > latest.get("at", 0):
                 latest = limit
+        groups = {}
+        if needs_groups and not pending:
+            chats = conversations(records,sessions,{},True)
+            for fid, group in sessions.items():
+                groups.setdefault(chats[group[-1]][3],set()).add(fid)
+
+        def allowed(entry):
+            # None means all files. An empty set must never count another chat.
+            return groups.get(entry[2],set()) if len(entry)>2 else None
+
+        # Use the same SQLite read transaction and cut for both tasks. A
+        # comparison does not change which task the collapsed orb follows.
+        if inspected:
+            selected = measurement_detail(db,inspected,recent.since,allowed(inspected))
+        if reference:
+            baseline = measurement_detail(db,reference,recent.since,allowed(reference))
         if timer:
-            measured = measured_usage(db, timer, recent.since, records, sessions, pending)
+            if timer==inspected:
+                measured = selected["total"]
+            elif timer==reference:
+                measured = baseline["total"]
+            else:
+                measured = measured_usage(db,timer,recent.since,allowed(timer))
     detail = dict(fresh=fresh or 0,cached=cached or 0,output=out or 0,reasoning=reason or 0,
                   count=count or 0,sessions=active,peak=peak or 0,last=last or 0)
     data = dict(today=total or 0, net=(fresh or 0)+(out or 0), month=month or 0, dayDetail=detail,
                 hit=round(100*cached/inp, 2) if inp else None, limitAt=latest.get("at", 0))
     if timer:
         data["meterTotal"] = measured
+    if inspected:
+        data["meterDetail"] = selected
+    if reference:
+        data["meterBase"] = baseline
+        data["meterSameScope"] = inspected[2:]==reference[2:]
     for used, minutes, reset in latest.get("windows", []):
         if minutes in (300, 10080):
             key = "short" if minutes == 300 else "week"
             data[key+"Used"] = used
             data[key+"Reset"] = reset if reset and 0 < reset < 253402300800 else 0
     return data
+
+
+class MeterProgress:
+    """Compare complete scans of the same running task, including its private binding."""
+    def __init__(self):
+        self.previous = self.change = None
+
+    def observe(self, timer, frame):
+        total, at = frame.get("meterTotal"), frame["updated"]
+        if not timer or timer[1] or frame["failed"] or total is None or not at:
+            self.previous = self.change = None
+            return
+        if frame["busy"]:
+            return
+        check = (timer,at,total)
+        if check != self.previous:
+            before = self.previous
+            self.previous, self.change = check, None
+            if before and before[0]==timer and at>before[1] and total>before[2]:
+                self.change = total-before[2]
+        if self.change is not None:
+            frame["meterChange"] = self.change
 
 
 class OrbHost:
@@ -162,6 +235,8 @@ class OrbHost:
         # unchanged scan, but never a date rollover or an index revision.
         s = self.dashboard
         key, data, previous, recent = None, {}, None, None
+        inspect_start = compare_start = None
+        progress = MeterProgress()
         try:
             with child.stdout, child.stdin:
                 for raw in child.stdout:
@@ -186,7 +261,14 @@ class OrbHost:
                         s.queue_sync()
                     reply = None
                     command = re.fullmatch(rb"timer:(start|stop):(\d{1,14})", event)
-                    if command:
+                    inspect = re.fullmatch(rb"inspect:(close|\d{1,14})",event)
+                    compare = re.fullmatch(rb"compare:(\d{1,14}):(\d{1,14})",event)
+                    if inspect:
+                        inspect_start = None if inspect[1]==b"close" else int(inspect[1])
+                        compare_start = None
+                    elif compare:
+                        inspect_start, compare_start = int(compare[1]), int(compare[2])
+                    elif command:
                         try:
                             s.measure(command[1].decode("ascii"), int(command[2]))
                             reply = "ok"
@@ -196,15 +278,34 @@ class OrbHost:
                             reply = "write"
                     elif event not in (b"tick", b"refresh", b"init"):
                         break
-                    timer, timer_issue = s.timer_state()
+                    entries, timer_issue = s.timer_state()
+                    timer = entries[0] if entries else ()
+                    inspected = reference = ()
+                    if compare_start is not None:
+                        # Only accept distinct saved intervals. Keep both IDs
+                        # fixed even when a new measurement takes first place.
+                        saved = {entry[0]:entry for entry in entries}
+                        if (inspect_start in saved and compare_start in saved and
+                                inspect_start!=compare_start):
+                            inspected, reference = saved[inspect_start], saved[compare_start]
+                        else:
+                            inspect_start, compare_start = 0, None
+                            inspected = timer
+                    elif inspect_start is not None and entries:
+                        # 0 follows the newest task. Older selections use the
+                        # saved start instant, so insertions cannot shift them.
+                        inspected = next((e for e in entries if e[0]==inspect_start),timer)
+                        if inspected==timer:
+                            inspect_start = 0
                     st = s.index.status.copy()
                     now = now_ms()
-                    revision = (st["version"], date.fromtimestamp(now / 1000), timer)
+                    revision = (st["version"], date.fromtimestamp(now / 1000), timer, inspected, reference)
                     failed = bool(st["failed"] or st["error"])
-                    if key != revision or recent is None or recent.needs_reload(now):
+                    reload_series = (recent is None or key[:2]!=revision[:2] or recent.needs_reload(now))
+                    if key != revision or reload_series:
                         try:
-                            window = RecentUsage(now,timer)
-                            data = snapshot(s.index, revision[1], window)
+                            window = RecentUsage(now,timer,inspected,reference)
+                            data = snapshot(s.index, revision[1], window, series=None if reload_series else recent)
                             key, recent = revision, window
                         except (sqlite3.Error, ValueError, OverflowError, OSError):
                             failed = True
@@ -221,6 +322,9 @@ class OrbHost:
                                    meterStart=timer[0] if timer else 0, meterEnd=timer[1] if timer else 0,
                                    meterFocused=len(timer)>2, meterIssue=timer_issue,
                                    failed=failed, manual=not s.prefs["refresh"], unit=s.prefs["unit"])
+                    progress.observe(timer,payload)
+                    if inspect_start is not None:
+                        payload["meterStarts"] = [entry[0] for entry in entries]
                     if event == b"init" and not self.headless:
                         if resume is None:
                             payload["marker"] = marker
@@ -228,7 +332,9 @@ class OrbHost:
                             payload["restoredLink"] = resume
                     if reply:
                         payload["meterReply"] = reply
-                    if not reply and payload == previous:
+                    # Always acknowledge an explicit page selection. A task
+                    # evicted since the last frame can resolve to that same page.
+                    if not reply and not inspect and not compare and payload == previous:
                         continue
                     child.stdin.write((json.dumps(payload, allow_nan=False)+"\n").encode("ascii"))
                     child.stdin.flush()

@@ -11,6 +11,20 @@ MAX_ROW = 8 * BLOCK
 UUID = re.compile(r"([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$", re.I)
 FIELDS = ("input_tokens", "cached_input_tokens", "output_tokens",
           "reasoning_output_tokens", "total_tokens", "cache_write_input_tokens")
+READER_VERSION = 2
+# Only use a short prefix to recognize an unambiguous outer type. In other
+# key orders a large payload can precede the type, even on valid usage rows.
+ROW_HEADER = re.compile(rb'\s*\{\s*(?:"timestamp"\s*:\s*"[^"\\]*"\s*,\s*)?"type"\s*:\s*"(\w+)"')
+META_TYPES = (b"token_usage_record", b"turn_context", b"session_meta")
+META_TAGS = tuple(b'"'+kind+b'"' for kind in (*META_TYPES,b"token_count"))
+
+
+def metadata_row(line):
+    match = ROW_HEADER.match(line, 0, 256)
+    if match:
+        kind = match[1]
+        return kind in META_TYPES or (kind == b"event_msg" and b'"token_count"' in line)
+    return any(tag in line for tag in META_TAGS)
 
 
 def log_key(path):
@@ -249,12 +263,16 @@ def scan_file(item, cancel=None):
     packed = path.suffix == ".zst"
     state = {k: 0 for k in ("repeat", "inherited", "resets", "fallback", "bad",
                               "baseline", "anomaly", "lines", "offset", "direct", "pairs","context")}
+    state["reader"] = READER_VERSION
     append = False
     entries = []
     with path.open("rb") as raw:
         if cached and not packed and cached["size"] < size:
             old = json.loads(cached["state"])
-            if old["offset"] and marker(raw, old["offset"]) == old.get("mark"):
+            # On the first append after an upgrade, recover usage skipped by
+            # the older filter. Leave inactive logs alone until a rebuild.
+            if (old.get("reader")==READER_VERSION and old["offset"] and
+                    marker(raw, old["offset"]) == old.get("mark")):
                 if old.get("complete"):
                     append, state = True, old
                 elif old.pop("accepted_tail",False):
@@ -274,12 +292,7 @@ def scan_file(item, cancel=None):
                 ordinal = state["lines"]
                 if cancel is not None and ordinal % 2048 == 0 and cancel.is_set():
                     raise InterruptedError()
-                relevant = (ordinal == 0 or line.find(b'"token_count"',0,300) >= 0 or
-                        line.find(b'"turn_context"',0,160) >= 0 or
-                        line.find(b'"session_meta"',0,160) >= 0 or
-                        line.find(b'"token_usage_record"',0,160) >= 0 or
-                        (line.startswith(b'{"ordinal"') and
-                         any(k in line[-256:] for k in (b'"token_count"',b'"turn_context"',b'"session_meta"',b'"token_usage_record"'))))
+                relevant = ordinal == 0 or metadata_row(line)
                 if not complete and not packed:
                     # An active writer may be midway through a line. Keep the
                     # checkpoint *before* the incomplete tail, never its bytes.

@@ -25,7 +25,7 @@ from activity import Measurements, activity, now_ms
 from ranking import Ranking
 from orb import OrbHost
 
-APP_VERSION = "1.16.0"
+APP_VERSION = "1.18.0"
 ASSETS = {"/":"index.html", "/app.js":"app.js", "/stats.js":"stats.js", "/trace.js":"trace.js", "/live.js":"live.js",
           "/measure.js":"measure.js","/digest.js":"digest.js","/poster.js":"poster.js","/reports.js":"reports.js",
           "/ranking.js":"ranking.js",
@@ -116,8 +116,9 @@ class Dashboard(ThreadingHTTPServer):
 
     def timer_state(self):
         with self.timer_lock:
-            entries = self.timers.entries
-            return (tuple(entries[0]) if entries else ()), bool(self.timers.issue)
+            # Keep each time range and its optional binding together while a
+            # dashboard may be starting, stopping or re-binding a measurement.
+            return tuple(map(tuple,self.timers.entries)), bool(self.timers.issue)
 
     def measure(self, action, running, ref="", start=None, prior=None):
         """Both interfaces use the same history, stale-write check and final scan."""

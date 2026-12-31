@@ -14,10 +14,10 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"meter"))
 from indexer import Index, connect
 from report import overview, detail, store_prefs, load_prefs, report_edges
-from parse import BLOCK, scan_file
+from parse import BLOCK, scan_file, metadata_row
 from activity import Measurements, activity
 from ranking import Ranking, PAGE
-from orb import snapshot, OrbHost, RecentUsage
+from orb import snapshot, OrbHost, RecentUsage, measurement_detail, MeterProgress
 from server import APP_VERSION, Dashboard, claim_instance
 
 NOW = datetime.now().astimezone().replace(hour=12, minute=0, second=0, microsecond=0)
@@ -143,6 +143,136 @@ class TestIndex(unittest.TestCase):
             self.assertEqual([r.get("meterTotal") for r in frames],[None,30,30,30,20,20])
             self.assertEqual(Measurements(self.index.db).entries,[[start,start+2000]])
             service.sync.assert_called_once_with()
+
+    def test_orb_task_drilldown_obeys_boundaries_and_keeps_current_meter(self):
+        ms=int(NOW.timestamp()*1000)
+        self.f.write_bytes(self.meta+self.ctx+record("before",usage(999),None,-.001)+
+                           record("left",usage(100,60,15,3),None,0)+
+                           record("right",usage(20,7,5,2),None,1.999)+
+                           record("live",usage(50,21,10,4),None,2))
+        self.scan()
+        with Dashboard(self.home,self.index.db.parent,headless=True) as service:
+            service.prefs["refresh"]=0
+            service.timers.entries=[[ms+2000,0],[ms,ms+2000]]
+            child=service.orb.child=MagicMock()
+            child.poll.return_value=0
+            child.stdout.__iter__.return_value=[
+                b"init",b"inspect:0",("inspect:"+str(ms)).encode(),b"tick",
+                b"inspect:0",b"inspect:17",b"inspect:close",b"tick"]
+            with patch("orb.now_ms",return_value=ms+3000), \
+                 patch("orb.measurement_detail",wraps=measurement_detail) as query:
+                service.orb._serve(child,"a"*32,Event(),{})
+            frames=[json.loads(call.args[0]) for call in child.stdin.write.call_args_list]
+            self.assertEqual(query.call_count,3)  # no history scan when closed or idle
+            # Idle ticks are suppressed, explicit page selections get a reply.
+            self.assertEqual([f["meterTotal"] for f in frames],[60]*6)
+            for frame in frames[:1]+frames[-1:]:
+                self.assertNotIn("meterDetail",frame)
+                self.assertNotIn("meterStarts",frame)
+            self.assertEqual(frames[1]["meterStarts"],[ms+2000,ms])
+            self.assertEqual(frames[1]["meterDetail"]["total"],60)
+            self.assertEqual(frames[2]["meterDetail"],dict(
+                start=ms,end=ms+2000,focused=False,total=140,fresh=53,cached=67,
+                output=20,reasoning=5,count=2,peak=115))
+            self.assertEqual(frames[3]["meterDetail"],frames[1]["meterDetail"])
+            self.assertEqual(frames[4]["meterDetail"],frames[1]["meterDetail"])
+            self.assertEqual(service.timers.entries,[[ms+2000,0],[ms,ms+2000]])
+
+    def test_orb_compare_pins_both_tasks_and_reuses_only_unchanged_series(self):
+        ms=int(NOW.timestamp()*1000)
+        a,b,c=ms,ms+2000,ms+4000
+        self.f.write_bytes(self.meta+self.ctx+record("old",usage(100,30,5),None,0)+
+                           record("current",usage(75,20,15),None,2))
+        self.scan()
+        with Dashboard(self.home,self.index.db.parent,headless=True) as service:
+            service.index=self.index
+            service.timers.entries=[[b,0],[a,b]]
+            child=service.orb.child=MagicMock()
+            child.poll.return_value=0
+            def commands():
+                yield b"init"
+                yield b"inspect:0"
+                yield f"compare:{b}:{a}".encode()
+                with self.f.open("ab") as stream:
+                    stream.write(record("more",usage(33),None,3))
+                    stream.write(record("other",usage(555),None,4))
+                self.scan()
+                yield b"tick"
+                service.timers.entries=[[c,0],[b,c],[a,b]]
+                yield b"tick"
+                yield f"compare:{a}:{b}".encode()
+                # Both page selection and fresh index revisions must work
+                # without altering the active task or joining the two totals.
+                service.timers.entries.pop()
+                yield b"tick"
+                yield f"compare:{b}:{b}".encode()
+                yield f"compare:{b}:123".encode()
+                yield b"inspect:close"
+            child.stdout.__iter__.side_effect=commands
+            with patch("orb.now_ms",return_value=ms+5000), \
+                 patch.object(RecentUsage,"load",autospec=True,side_effect=RecentUsage.load) as load:
+                service.orb._serve(child,"a"*32,Event(),{})
+            frames=[json.loads(call.args[0]) for call in child.stdin.write.call_args_list]
+            self.assertEqual(len(frames),10)
+            self.assertEqual(load.call_count,2)
+            self.assertEqual([(f["meterDetail"]["total"],f["meterBase"]["total"],f["meterTotal"])
+                              for f in frames[2:6]],[(90,105,90),(678,105,678),(123,105,555),(105,123,555)])
+            self.assertTrue(all(f["meterSameScope"] for f in frames[2:6]))
+            self.assertEqual(frames[4]["meterStarts"],[c,b,a])
+            self.assertEqual(frames[4]["meterDetail"]["end"],c)
+            for f in frames[:2]+frames[6:]:
+                self.assertNotIn("meterBase",f)
+                self.assertNotIn("meterSameScope",f)
+            self.assertTrue(all(f["meterDetail"]["start"]==c for f in frames[6:9]))
+            self.assertNotIn("meterDetail",frames[9])
+            self.assertEqual(service.timers.entries,[[c,0],[b,c]])
+
+    def test_orb_compare_uses_new_series_on_time_boundaries(self):
+        ms=int(NOW.timestamp()*1000)
+        self.f.write_bytes(self.meta+self.ctx+record("early",usage(70),None,0)+record("late",usage(80),None,3))
+        self.scan()
+        with Dashboard(self.home,self.index.db.parent,headless=True) as service:
+            service.timers.entries=[[ms+1000,0],[ms,ms+1000]]
+            child=service.orb.child=MagicMock()
+            child.poll.return_value=0
+            child.stdout.__iter__.return_value=[
+                b"init",b"inspect:0",f"compare:{ms+1000}:{ms}".encode(),b"tick",b"tick",b"tick"]
+            moments=[ms+2000,ms+2500,ms+3000,ms+3001,ms+2999,ms+86400000]
+            with patch("orb.now_ms",side_effect=moments), \
+                 patch.object(RecentUsage,"load",autospec=True,side_effect=RecentUsage.load) as load:
+                service.orb._serve(child,"a"*32,Event(),{})
+            frames=[json.loads(call.args[0]) for call in child.stdin.write.call_args_list]
+            self.assertEqual(load.call_count,4)
+            self.assertEqual([f["meterDetail"]["total"] for f in frames[2:]],[0,80,0,80])
+            self.assertEqual([f["meterBase"]["total"] for f in frames[2:]],[70]*4)
+            self.assertEqual([sum(f["windows"][0]["bars"]) for f in frames],[70,70,70,150,70,0])
+            self.assertEqual(frames[-1]["today"],0)
+
+    def test_live_meter_progress_never_crosses_scopes_or_partial_checks(self):
+        progress=MeterProgress()
+        first=(1,0,"a"*32)
+        other=(1,0,"b"*32)
+        def observed(at,total,scope=first,**flags):
+            frame=dict(updated=at,meterTotal=total,busy=False,failed=False)
+            frame.update(flags)
+            progress.observe(scope,frame)
+            return frame.get("meterChange")
+        self.assertIsNone(observed(1,2250000000))
+        self.assertIsNone(observed(2,2250000070,busy=True))
+        self.assertEqual(observed(3,2250000120),120)
+        self.assertEqual(observed(3,2250000120),120)
+        self.assertIsNone(observed(4,2250000120))
+        self.assertIsNone(observed(5,3200000000,other))
+        self.assertIsNone(observed(6,None,other))
+        self.assertIsNone(observed(7,3300000000,other))
+        self.assertIsNone(observed(8,3500000000,other,failed=True))
+        self.assertIsNone(observed(9,3600000000,other))
+        self.assertIsNone(observed(10,5,other))
+        self.assertEqual(observed(11,15,other),10)
+        self.assertIsNone(observed(8,25,other))
+        self.assertIsNone(observed(12,50,(1,12)))
+        self.assertIsNone(observed(13,900,(12,0)))
+        self.assertIsNone(observed(14,None,()))
 
     def test_orb_timer_failure_does_not_close_pipe(self):
         with Dashboard(self.home,self.index.db.parent,headless=True) as service:
@@ -477,6 +607,70 @@ class TestIndex(unittest.TestCase):
                 self.assertEqual(self.scan(), (i,120*i))
                 self.assertEqual(self.index.status["changed"],0)
         self.assertEqual(self.scan(), (4,480))
+
+    def test_usage_type_after_payload_in_open_and_archived_logs(self):
+        # Same usage, three different JSON key orders, including a type
+        # outside both of the old fixed prefix and suffix filters.
+        def entry(label, order):
+            fields=json.loads(record(label,usage(100,40,30,12),None))
+            if order=="last":
+                fields=dict(timestamp=fields["timestamp"],payload=fields["payload"],type=fields["type"])
+            elif order=="middle":
+                fields={"before":"a"*260,**fields,"after":"z"*400}
+            return json.dumps(fields).encode()+b"\n"
+        events=[entry("a","first"),entry("b","last"),entry("c","middle")]
+        self.assertGreater(events[1].index(b'"token_usage_record"'),160)
+        with self.f.open("wb",buffering=0) as writer:
+            writer.write(self.meta+self.ctx+events[0])
+            self.assertEqual(self.scan(),(1,130))
+            writer.write(events[1][:-50])
+            self.assertEqual(self.scan(),(1,130))
+            writer.write(events[1][-50:])
+            self.assertEqual(self.scan(),(2,260))
+            writer.write(events[2][:-1])
+            self.assertEqual(self.scan(),(3,390))
+            writer.write(b"\n")
+            self.assertEqual(self.scan(),(3,390))
+            self.assertEqual(snapshot(self.index,NOW.date())["today"],390)
+        self.assertEqual(self.scan(True),(3,390))
+        packed=self.f.with_suffix(".jsonl.zst")
+        packed.write_bytes(zstd.compress(self.f.read_bytes()))
+        self.f.unlink()
+        self.assertEqual(self.scan(),(3,390))
+
+    def test_old_checkpoint_recovers_skipped_rows_once_when_log_grows(self):
+        first=record("first",usage(20),None)
+        hidden=line("token_usage_record",dict(response_id="missed",usage=usage(31),padding="x"*500),
+                    sorted_keys=True)
+        self.f.write_bytes(self.meta+first+hidden)
+        # Reproduce an old index that advanced past a row it did not count.
+        with patch("parse.metadata_row",side_effect=lambda row:b'"token_usage_record"' in row[:160]):
+            self.assertEqual(self.scan(),(1,20))
+        with closing(connect(self.index.db)) as db, db:
+            db.execute("UPDATE files SET state=json_remove(state,'$.reader')")
+        self.assertEqual(self.scan(),(1,20))
+        self.assertEqual(self.index.status["changed"],0)
+        with self.f.open("ab",buffering=0) as writer:
+            writer.write(record("next",usage(40),None))
+            self.assertEqual(self.scan(),(3,91))
+            writer.write(record("last",usage(50),None))
+            with patch("parse.metadata_row",wraps=metadata_row) as classify:
+                self.assertEqual(self.scan(),(4,141))
+                self.assertEqual(classify.call_count,1)
+        self.assertEqual(self.scan(True),(4,141))
+
+    def test_late_context_checkpoint_and_unrelated_nested_usage(self):
+        padding="PRIVATE_CONTENT"*70
+        ctx=line("turn_context",dict(padding=padding,model="late-model"),sorted_keys=True)
+        event=line("event_msg",dict(type="token_count",padding=padding,
+                   info=dict(last_token_usage=usage(55,20,15),total_token_usage=usage(55,20,15))),
+                   sorted_keys=True)
+        unrelated=line("response_item",dict(type="token_usage_record",usage=usage(450),text=padding))
+        self.f.write_bytes(self.meta+ctx+unrelated+event)
+        self.assertEqual(self.scan(),(1,70))
+        with closing(connect(self.index.db)) as db:
+            self.assertEqual(db.execute("SELECT model FROM events").fetchone()[0],"late-model")
+            self.assertNotIn(padding,db.execute("SELECT state FROM files").fetchone()[0])
 
     def test_failed_worker_does_not_strand_refresh_or_shutdown(self):
         self.f.write_bytes(record("first",usage(175),usage(175)))
@@ -856,11 +1050,24 @@ class TestIndex(unittest.TestCase):
         self.assertEqual(overview(self.index,True)["chats"][root][3],ref)
         ms=int(NOW.timestamp()*1000)
         for focus,expected in [(ref,210),("0"*32,None)]:
-            window=RecentUsage(ms+2500,(ms,0,focus))
+            window=RecentUsage(ms+2500,(ms,0,focus),(ms,0,focus))
             snap=snapshot(self.index,NOW.date(),window)
             self.assertEqual(snap["meterTotal"],expected)
+            self.assertEqual(snap["meterDetail"]["total"],expected)
+            self.assertTrue(snap["meterDetail"]["focused"])
+            history=snapshot(self.index,NOW.date(),RecentUsage(ms+2500,(ms+2400,0),(ms,ms+2400,focus)))
+            self.assertEqual(history["meterDetail"]["total"],expected)
+            self.assertEqual(history["meterTotal"],0)
+            pair=snapshot(self.index,NOW.date(),RecentUsage(ms+2500,(ms+2400,0),
+                          (ms+2400,0),(ms,ms+2400,focus)))
+            self.assertEqual(pair["meterBase"]["total"],expected)
+            self.assertFalse(pair["meterSameScope"])
+            self.assertEqual(pair["meterDetail"]["total"],0)
+            self.assertNotIn(focus,str(pair))
             for text in ("root-id","not-in-index","Visible title","branch",ref):
                 self.assertNotIn(text,str(snap))
+                self.assertNotIn(text,str(history))
+                self.assertNotIn(text,str(pair))
         (self.home/"session_index.jsonl").write_text('{"id":"root-id","thread_name":"Renamed"}\n')
         self.assertEqual(overview(self.index)["chats"][root][3],ref)
         self.assertEqual(sum(row[7] for row in self.data["rows"]

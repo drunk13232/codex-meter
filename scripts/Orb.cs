@@ -15,7 +15,7 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("Codex Meter · 悬浮球")]
-[assembly: System.Reflection.AssemblyVersion("1.16.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.18.0.0")]
 
 sealed class DayDetail {
     public long fresh { get; set; }
@@ -90,6 +90,46 @@ sealed class ResponseUsage {
     }
 }
 
+sealed class MeterDetail {
+    public long start { get; set; }
+    public long end { get; set; }
+    public bool focused { get; set; }
+    public long? total { get; set; }
+    public long fresh { get; set; }
+    public long cached { get; set; }
+    public long output { get; set; }
+    public long reasoning { get; set; }
+    public long count { get; set; }
+    public long peak { get; set; }
+
+    public string Interval {
+        get {
+            string from=Stats.Clock(start/1000,"MM/dd HH:mm:ss");
+            if (end==0) return from+"  至今";
+            bool same=Stats.Clock(start/1000,"yyyyMMdd")==Stats.Clock(end/1000,"yyyyMMdd");
+            return from+" – "+Stats.Clock(end/1000,same?"HH:mm:ss":"MM/dd HH:mm:ss");
+        }
+    }
+
+    // Match the live dashboard. Include idle time and avoid extrapolating
+    // from a partial first minute, especially after a large initial response.
+    public static long? Rate(long amount, long from, long to) {
+        long ms=to-from;
+        return ms<60000 ? (long?)null : (long)Math.Floor(amount*60000.0/ms+0.5);
+    }
+
+    // The dashboard's comparison uses uncached input + output per minute.
+    // A real zero (all cached) differs from a task with no matched responses.
+    public decimal? CompareValue(CardAction metric, long now) {
+        if (!total.HasValue || count==0) return null;
+        if (metric==CardAction.CompareTotal) return total.Value;
+        decimal net=(decimal)fresh+output;
+        if (metric==CardAction.CompareNet) return net;
+        long elapsed=(end==0 ? now*1000 : end)-start;
+        return elapsed<60000 ? (decimal?)null : net*60000/elapsed;
+    }
+}
+
 sealed class Stats {
     public long today { get; set; }
     public DayDetail dayDetail { get; set; }
@@ -102,6 +142,11 @@ sealed class Stats {
     public long meterStart { get; set; }
     public long meterEnd { get; set; }
     public long? meterTotal { get; set; }
+    public long? meterChange { get; set; }
+    public long[] meterStarts { get; set; }
+    public MeterDetail meterDetail { get; set; }
+    public MeterDetail meterBase { get; set; }
+    public bool meterSameScope { get; set; }
     public bool meterFocused { get; set; }
     public bool meterIssue { get; set; }
     public string meterReply { get; set; }
@@ -138,7 +183,11 @@ sealed class Stats {
     }
 
     public string Elapsed(long now) {
-        long seconds=Math.Max(0,((meterEnd>0 ? meterEnd : now*1000)-meterStart)/1000);
+        return Duration(meterStart,meterEnd,now);
+    }
+
+    public static string Duration(long start, long end, long now) {
+        long seconds=Math.Max(0,((end>0 ? end : now*1000)-start)/1000);
         return (seconds>=3600 ? seconds/3600+":" : "") +
                (seconds/60%60).ToString("00")+":"+(seconds%60).ToString("00");
     }
@@ -280,6 +329,8 @@ enum CardAction {
     None, Meter, Refresh, Collapse, Overview, Details, Quotas, FlipQuota, Trends,
     Five, Fifteen, Hour, FiveHours, ShowChart,
     Compact, Responses, ShowLatest, Checks, PriorOne, PriorTwo, PriorThree, PriorFour, ResumeLatest,
+    Tasks, OlderTask, NewerTask, CurrentTask,
+    Compare, SwapTasks, CompareTotal, CompareNet, ComparePace,
     Today, Net, Month, RecentFive, RecentHour, ShortQuota, WeekQuota
 }
 
@@ -310,6 +361,37 @@ sealed class CardState {
     public CardAction tab=CardAction.Overview;
     public bool compact;
     public bool checks;
+    public bool tasks;
+    public long taskStart, compareStart;
+    public long[] starts=new long[0];
+    public CardAction compareMetric=CardAction.CompareTotal;
+    public int TaskIndex { get { return taskStart==0 ? 0 : Array.IndexOf(starts,taskStart); } }
+    public int BaseIndex { get { return Array.IndexOf(starts,compareStart); } }
+    public bool Comparing { get { return tasks && compareStart>0; } }
+    public bool Historical { get { return tasks && !Comparing && taskStart>0; } }
+    public bool taskReady;
+
+    public long TaskTarget(CardAction action) {
+        if (action==CardAction.CurrentTask && Historical) return 0;
+        if (!tasks || !taskReady) return -1;
+        if (action==CardAction.Compare) {
+            if (Comparing || starts.Length<2 || TaskIndex<0) return -1;
+            return starts[TaskIndex+1<starts.Length ? TaskIndex+1 : TaskIndex-1];
+        }
+        if (action==CardAction.SwapTasks) return Comparing ? compareStart : -1;
+        if (action!=CardAction.OlderTask && action!=CardAction.NewerTask) return -1;
+        int step=action==CardAction.OlderTask?1:-1;
+        int index=(Comparing?BaseIndex:TaskIndex)+step;
+        if (Comparing && index==TaskIndex) index+=step;
+        if (index<0 || index>=starts.Length) return -1;
+        return index==0 && !Comparing ? 0 : starts[index];
+    }
+
+    public MeterDetail Task(Stats s) {
+        if (!tasks || s.meterDetail==null || s.meterIssue) return null;
+        long selected=taskStart==0 ? s.meterStart : taskStart;
+        return s.meterDetail.start==selected ? s.meterDetail : null;
+    }
     public bool hovering;
     ResponseUsage[] responses;
     public ResponseUsage review;
@@ -334,6 +416,15 @@ sealed class CardState {
     public long confirmed;
 
     public void Observe(Stats s) {
+        if (tasks && s.meterStarts!=null) {
+            starts=s.meterStarts;
+            if (Comparing && (TaskIndex<0 || BaseIndex<0)) {
+                taskStart=compareStart=0;
+                notice="记录已移出，回到最新";
+            }
+            if (!Comparing && TaskIndex<=0) taskStart=0;
+            taskReady=Task(s)!=null && (!Comparing || (s.meterBase!=null && s.meterBase.start==compareStart));
+        }
         responses=s.latest;
         if (review!=null && ReviewIndex<0) review=null;
         if (s.busy || s.queued) return;
@@ -353,9 +444,13 @@ sealed class CardState {
     public string ChangeLabel(Stats s, Options o, long now) {
         var row=LastCheck;
         if (!o.showChange || row==null || row.at!=s.updated || s.busy || s.failed || s.Late(now) ||
-            o.chart>=0 || o.metric>2 || (s.Running && o.follow) ||
             now<row.at/1000 || now-row.at/1000>=30 ||
             Stats.Clock(now,"yyyyMMdd")!=Stats.Clock(row.at/1000,"yyyyMMdd")) return null;
+        if (s.Running && o.follow) {
+            if (!s.meterTotal.HasValue || !(s.meterChange>0)) return null;
+            return s.Elapsed(now)+" +"+OrbArt.Compact(s.meterChange.Value,s.unit=="cn");
+        }
+        if (o.chart>=0 || o.metric>2) return null;
         long? delta=o.metric==0 ? row.change : o.metric==1 ? row.netChange : row.monthChange;
         if (!delta.HasValue || delta<=0) return null;
         string label=o.metric==0 ? "今日" : o.metric==1 ? "去缓存" : "本月";
@@ -396,6 +491,10 @@ sealed class CardState {
         new Rectangle(15,259,270,20), new Rectangle(15,279,270,20),
         new Rectangle(15,299,270,20), new Rectangle(15,319,270,20),
         new Rectangle(187,89,96,27),
+        new Rectangle(15,344,171,52), new Rectangle(15,48,70,27),
+        new Rectangle(215,48,70,27), new Rectangle(191,355,86,30),
+        new Rectangle(149,48,61,27), new Rectangle(218,354,61,32),
+        new Rectangle(20,354,61,32), new Rectangle(83,354,61,32), new Rectangle(146,354,61,32),
         new Rectangle(15,149+ContentOffset,270,21), new Rectangle(15,170+ContentOffset,270,21),
         new Rectangle(15,191+ContentOffset,270,21),
         // The saved metric order is five minutes then one hour. Overview draws the hour on the left.
@@ -407,9 +506,23 @@ sealed class CardState {
         return new Point((p.X-card.X)*OrbArt.CardW/card.Width,(p.Y-card.Y)*Height/card.Height);
     }
     public Rectangle Bounds(CardAction action) {
-        if (action==CardAction.Meter) return new Rectangle(191,Height-54,86,30);
+        if (action==CardAction.Compare)
+            return TaskTarget(action)>0 ? Buttons[(int)action] : Rectangle.Empty;
+        if (action>=CardAction.SwapTasks && action<=CardAction.ComparePace) {
+            if (!Comparing || (action==CardAction.SwapTasks && !taskReady)) return Rectangle.Empty;
+            var r=Buttons[(int)action];
+            r.Y=Height-55;
+            return r;
+        }
+        if (Comparing && (action==CardAction.Meter || action==CardAction.CurrentTask || action==CardAction.Tasks))
+            return Rectangle.Empty;
+        if (action==CardAction.Meter || action==CardAction.CurrentTask)
+            return (action==CardAction.CurrentTask)==Historical ? new Rectangle(191,Height-54,86,30) : Rectangle.Empty;
+        if (action==CardAction.Tasks) return new Rectangle(15,Height-65,171,52);
+        if (action==CardAction.OlderTask || action==CardAction.NewerTask)
+            return TaskTarget(action)>=0 ? Buttons[(int)action] : Rectangle.Empty;
         if (action==CardAction.Checks) return Buttons[(int)action];
-        if (checks && action!=CardAction.Refresh && action!=CardAction.Collapse && action!=CardAction.Compact)
+        if ((checks || tasks) && action!=CardAction.Refresh && action!=CardAction.Collapse && action!=CardAction.Compact)
             return Rectangle.Empty;
         if (compact) {
             if (action==CardAction.Today) return new Rectangle(16,50,131,47);
@@ -444,7 +557,7 @@ sealed class CardState {
         return p.Y<HeaderHeight && action==CardAction.None;
     }
     public int Bucket(Point p) {
-        if (compact || checks) return -1;
+        if (compact || checks || tasks) return -1;
         int y=p.Y-ContentOffset;
         if (tab==CardAction.Trends && Chart.Contains(p.X,y))
             return (p.X-Chart.X)*UsageWindow.Counts[range]/Chart.Width;
@@ -563,11 +676,16 @@ static class OrbArt {
         }
     }
 
-    static void ExactFace(Graphics g, Stats s, Options o, long amount, bool strip) {
+    static void ExactFace(Graphics g, Stats s, Options o, long amount, bool strip, long now) {
         string label=new [] {"今日","今日去缓存","本月","近 5 分钟","近 1 小时","","","最近一笔"}[o.metric];
         string stamp=s.busy || s.queued ? "正在检查" :
                      s.updated>0 ? "检查 "+Stats.Clock(s.updated/1000,"HH:mm:ss") : "等待检查";
         string number=amount.ToString("N0",Inv);
+        if (o.follow && s.Running) {
+            label=(s.meterFocused?"对话 ":"计量 ")+s.Elapsed(now);
+            var rate=MeterDetail.Rate(amount,s.meterStart,now*1000);
+            stamp=rate.HasValue ? Compact(rate.Value,s.unit=="cn")+"/分钟" : "未满 1 分钟";
+        }
         if (strip) {
             Text(g,label+" · "+stamp,8,15,104,10.5f,Mint);
             Text(g,number,11,31,98,16.5f,White,true,StringAlignment.Center,true);
@@ -603,13 +721,13 @@ static class OrbArt {
                      s.ScanAge(now) ?? (s.busy && s.updated==0 ? "更新中…" :
                      chart && !amount.HasValue ? "走势暂不可用" : null);
         string age=latest && s.Last!=null ? s.Last.Age(now) : "近 1h 暂无";
-        bool exact=hover && o.exactOnHover && !quota && !live && !chart && issue==null && amount.HasValue;
+        bool exact=hover && o.exactOnHover && !quota && !chart && issue==null && amount.HasValue;
         Color top=Color.FromArgb(71,78,183),bottom=Color.FromArgb(16,23,56);
         if (strip) {
             for (int i=0; i<3; i++) Round(g,Color.FromArgb(25,8,16,45),i,2+i,120-i*2,48-i*2,24-i);
             Round(g,Color.FromArgb(31,40,79),2,2,116,44,22);
             if (exact) {
-                ExactFace(g,s,o,amount.Value,true);
+                ExactFace(g,s,o,amount.Value,true,now);
                 return;
             }
             using (var bg=new LinearGradientBrush(new Rectangle(6,6,38,38),top,bottom,55f))
@@ -652,7 +770,7 @@ static class OrbArt {
         bool dual=rings.Dual && issue==null, twoRows=dual && o.size!=0;
         if (dual) Ring(g,new RectangleF(16,16,88,88),3,second,inner);
         if (exact) {
-            ExactFace(g,s,o,amount.Value,false);
+            ExactFace(g,s,o,amount.Value,false,now);
             return;
         }
         if (quota) {
@@ -801,23 +919,46 @@ static class OrbArt {
         int topY=ui.Height-65;
         Round(g,Color.FromArgb(36,47,83),14,topY,272,52,10);
         Color baseColor=Color.FromArgb(43,55,93);
+        Button(g,ui,CardAction.Compact,ui.compact?"详细":"精简",baseColor,White);
+        Button(g,ui,CardAction.Refresh,s.queued?"待刷新":"刷新",baseColor,s.queued?Muted:White);
+        Button(g,ui,CardAction.Collapse,"收起",baseColor,White);
+        if (ui.Comparing) {
+            string[] tabs={"总用量","去缓存","每分钟"};
+            for (int i=0;i<tabs.Length;i++) {
+                var metric=CardAction.CompareTotal+i;
+                bool active=ui.compareMetric==metric;
+                Button(g,ui,metric,tabs[i],active?Color.FromArgb(31,81,89):Color.Transparent,active?Mint:Muted);
+            }
+            if (ui.taskReady) Button(g,ui,CardAction.SwapTasks,"互换",baseColor,Lilac);
+            return;
+        }
+        bool hover=ui.hot==CardAction.Tasks;
+        if (hover) Round(g,Color.FromArgb(24,Mint),15,topY,171,52,10);
         string scope=s.meterFocused?"锁定对话":"全部项目";
         string top=s.meterStart>0 ? (s.Running?"计量中":"上次计量")+" · "+scope+" · "+s.Elapsed(now) : "任务计量";
         string value=s.meterStart==0 ? "统计全部项目" :
             s.meterTotal.HasValue ? s.meterTotal.Value.ToString("N0",Inv)+" Token" :
             s.meterFocused ? "等待对话关联" : "暂时无法统计";
+        var detail=ui.Task(s);
+        if (!ui.Historical && detail!=null && detail.total.HasValue) {
+            top=ui.StatusLine(s,now);
+            value=detail.count>0 ? "平均每笔 "+Math.Floor((double)detail.total.Value/detail.count+0.5).ToString("N0",Inv) :
+                  s.Running?"等待首笔响应":"这段时间暂无响应";
+        }
+        if (hover) top=ui.tasks?"返回小窗":"查看计量详情与历史";
         if (s.meterIssue) value="请在面板检查计量记录";
         if (!saved) top="位置或偏好未能保存";
         if (ui.notice!=null) top=ui.notice;
-        Text(g,top,24,topY+15,160,11.5f,ui.notice!=null || !saved ? Amber : s.Running?Mint:Muted,false,StringAlignment.Near);
-        Text(g,value,24,topY+35,160,14,White,true,StringAlignment.Near);
+        Text(g,top,24,topY+15,144,11.5f,ui.notice!=null || !saved ? Amber : hover || s.Running?Mint:Muted,false,StringAlignment.Near);
+        Text(g,value,24,topY+35,144,14,White,true,StringAlignment.Near);
+        Text(g,ui.tasks?"‹":"›",168,topY+25,15,22,Mint,true,StringAlignment.Center,true);
         bool disabled=ui.waiting || s.meterIssue;
-        Button(g,ui,CardAction.Meter,ui.waiting?"处理中…":s.meterIssue?"计量不可用":s.Running?"结束计量":"开始计量",
-               disabled?baseColor:s.Running?Color.FromArgb(110,57,77):Color.FromArgb(89,96,218),
-               disabled?Muted:s.Running?Color.FromArgb(255,207,211):White);
-        Button(g,ui,CardAction.Compact,ui.compact?"详细":"精简",baseColor,White);
-        Button(g,ui,CardAction.Refresh,s.queued?"待刷新":"刷新",baseColor,s.queued?Muted:White);
-        Button(g,ui,CardAction.Collapse,"收起",baseColor,White);
+        if (ui.Historical)
+            Button(g,ui,CardAction.CurrentTask,"回到最新",Color.FromArgb(31,81,89),Mint);
+        else
+            Button(g,ui,CardAction.Meter,ui.waiting?"处理中…":s.meterIssue?"计量不可用":s.Running?"结束计量":"开始计量",
+                   disabled?baseColor:s.Running?Color.FromArgb(110,57,77):Color.FromArgb(89,96,218),
+                   disabled?Muted:s.Running?Color.FromArgb(255,207,211):White);
     }
 
     static void Tab(Graphics g, CardState ui, CardAction action, string title) {
@@ -872,6 +1013,167 @@ static class OrbArt {
         g.Restore(state);
     }
 
+    static void Composition(Graphics g, int y, long fresh, long cached, long output) {
+        long[] parts={fresh,cached,output};
+        string[] labels={"未缓存输入","缓存输入","输出"};
+        Color[] palette={Blue,Mint,Amber};
+        double sum=(double)fresh+cached+output;
+        float left=25;
+        for (int i=0;i<3;i++) {
+            float width=sum==0 ? 0 : (float)(250.0*parts[i]/sum);
+            if (width>0) Round(g,palette[i],left,y,width,5,2);
+            left+=width;
+            int x=25+i*86;
+            Text(g,labels[i],x,y+18,78,11,Muted,false,StringAlignment.Near);
+            Text(g,parts[i].ToString("N0",Inv),x,y+36,78,13,palette[i],true,StringAlignment.Near,true);
+        }
+    }
+
+    static void TaskPageButton(Graphics g, CardState ui, CardAction action, string title) {
+        if (ui.TaskTarget(action)>=0)
+            Button(g,ui,action,title,Color.FromArgb(43,55,93),White);
+        else {
+            var r=CardState.Buttons[(int)action];
+            Text(g,title,r.X,r.Y+r.Height/2,r.Width,12,Color.FromArgb(126,140,170));
+        }
+    }
+
+    static string PairNumber(decimal? value, CardAction metric) {
+        if (!value.HasValue) return "—";
+        if (metric!=CardAction.ComparePace) return value.Value.ToString("N0",Inv);
+        return value>0 && value<0.1m ? "<0.1" : value.Value.ToString("#,0.#",Inv);
+    }
+
+    internal static string PairChange(decimal current, decimal reference) {
+        if (reference==0) return "对照为 0";
+        decimal change=(current-reference)*100/reference;
+        if (change==0) return "0%";
+        decimal magnitude=Math.Abs(change);
+        return (change<0?"−":"+")+(magnitude<0.01m?"<0.01":magnitude.ToString("#,0.##",Inv))+"%";
+    }
+
+    static void PairBar(Graphics g, int y, string name, MeterDetail d, decimal? value, decimal max,
+                        Color color, CardAction metric) {
+        Text(g,name,25,y,30,12,color,true,StringAlignment.Near);
+        Text(g,Stats.Clock(d.start/1000,"MM/dd HH:mm:ss"),59,y,97,11.5f,Muted,false,StringAlignment.Near,true);
+        Text(g,PairNumber(value,metric),159,y,116,14,White,true,StringAlignment.Far,true);
+        Round(g,Color.FromArgb(60,70,112),25,y+10,250,4,2);
+        if (value>0 && max>0) Round(g,color,25,y+10,(float)(250*value.Value/max),4,2);
+    }
+
+    static void Comparison(Graphics g, Stats s, long now, CardState ui) {
+        bool mini=ui.compact;
+        Text(g,"对照  "+(ui.BaseIndex+1)+" / "+ui.starts.Length,87,61,126,12,Lilac,true);
+        Round(g,Color.FromArgb(38,49,88),14,80,272,mini?96:128,12);
+        var a=ui.Task(s);
+        var b=s.meterBase;
+        if (!ui.taskReady || a==null || b==null || b.start!=ui.compareStart) {
+            Text(g,s.failed?"读取失败，请刷新重试":"正在读取两段计量…",25,mini?128:144,250,14,Muted);
+            return;
+        }
+        CardAction metric=ui.compareMetric;
+        bool pace=metric==CardAction.ComparePace;
+        string label=pace?"去缓存 / 分钟":metric==CardAction.CompareNet?"去缓存用量":"总用量";
+        string scope=s.meterSameScope?(a.focused?"同一对话":"全部项目"):
+                     a.focused && b.focused?"不同对话":a.focused?"本次锁定 · 对照全部":"本次全部 · 对照锁定";
+        string live=a.end==0?"本次计量中":b.end==0?"对照计量中":"";
+        string state=s.failed || s.Late(now)?"数据待核实":s.busy?"刷新中":live;
+        string subtitle=label+(state.Length==0?"":" · "+state);
+        int meta=mini?166:96;
+        Text(g,subtitle,25,meta,142,11.5f,s.failed || s.Late(now)?Amber:Muted,false,StringAlignment.Near);
+        Text(g,scope,169,meta,106,11.5f,s.meterSameScope?Muted:Amber,false,StringAlignment.Far);
+        decimal? x=a.CompareValue(metric,now),y=b.CompareValue(metric,now);
+        bool valid=x.HasValue && y.HasValue;
+        int headline=mini?96:119;
+        if (valid) {
+            decimal delta=x.Value-y.Value;
+            string direction=pace?(delta>0?"每分多 ":"每分少 "):(delta>0?"多用 ":"少用 ");
+            string summary=delta==0?"两段相同":direction+PairNumber(Math.Abs(delta),metric);
+            Color ink=delta==0?White:delta<0?Mint:Amber;
+            Text(g,summary,25,headline,166,mini?16:20,White,true,StringAlignment.Near);
+            Text(g,PairChange(x.Value,y.Value),193,headline,82,mini?13:15,ink,true,StringAlignment.Far);
+        } else {
+            string reason=!a.total.HasValue || !b.total.HasValue?"等待对话关联":
+                          a.count==0 || b.count==0?"暂无响应":"未满 1 分钟";
+            string side=!x.HasValue && !y.HasValue?"两段":!x.HasValue?"本次":"对照";
+            Text(g,side+reason+"，暂不比较",25,headline,250,mini?13:15,Amber,true,StringAlignment.Near);
+        }
+        decimal max=valid?Math.Max(x.Value,y.Value):0;
+        PairBar(g,mini?116:145,"本次",a,x,max,Mint,metric);
+        PairBar(g,mini?142:178,"对照",b,y,max,Lilac,metric);
+        if (mini) return;
+        Text(g,"指标",25,222,75,11,Muted,false,StringAlignment.Near);
+        Text(g,"本次",103,222,80,11,Mint,true,StringAlignment.Far);
+        Text(g,"对照",191,222,84,11,Lilac,true,StringAlignment.Far);
+        string[] labels={"总用量","去缓存","去缓存 / 分","响应笔数","计量时长"};
+        for (int i=0;i<labels.Length;i++) {
+            int line=242+i*21;
+            var row=CardAction.CompareTotal+i;
+            bool chosen=i<3 && metric==row;
+            if (chosen) Round(g,Color.FromArgb(32,Mint),15,line-10,270,20,6);
+            Text(g,labels[i],25,line,75,11.5f,chosen?Mint:Muted,false,StringAlignment.Near);
+            for (int column=0;column<2;column++) {
+                var d=column==0?a:b;
+                string value=i==4?Stats.Duration(d.start,d.end,now):i==3?
+                    (d.total.HasValue?d.count.ToString("N0",Inv):"—"):PairNumber(d.CompareValue(row,now),row);
+                Text(g,value,column==0?103:191,line,column==0?80:84,12.5f,
+                     chosen?(column==0?Mint:Lilac):White,chosen,StringAlignment.Far,true);
+            }
+        }
+    }
+
+    static void Tasks(Graphics g, Stats s, long now, CardState ui) {
+        var d=ui.Task(s);
+        TaskPageButton(g,ui,CardAction.OlderTask,"‹  前一段");
+        TaskPageButton(g,ui,CardAction.NewerTask,"后一段  ›");
+        if (ui.Comparing) {
+            Comparison(g,s,now,ui);
+            return;
+        }
+        if (ui.TaskTarget(CardAction.Compare)>0) {
+            Text(g,(ui.TaskIndex+1)+" / "+ui.starts.Length,86,61,61,12,ui.Historical?Lilac:Mint,true);
+            Button(g,ui,CardAction.Compare,"对比",Color.FromArgb(31,81,89),Mint);
+        } else Text(g,d==null || !ui.taskReady?"任务计量":"最新  1 / 1",87,61,126,12,Mint,true);
+        Round(g,Color.FromArgb(38,49,88),14,80,272,ui.compact?96:132,12);
+        if (d==null) {
+            bool empty=s.meterStart==0 && !s.meterIssue;
+            string message=s.meterIssue?"计量记录无法读取":empty?"暂无计量记录":s.failed?"暂时无法读取用量":"正在读取计量…";
+            string hint=s.meterIssue?"请在主面板检查计量记录":empty?"点击下方「开始计量」记录这次任务":s.failed?"请点击上方「刷新」重试":"";
+            int y=ui.compact?115:134;
+            Text(g,message,20,y,260,15,White,true);
+            Text(g,hint,20,y+28,260,12,Muted);
+            return;
+        }
+        string scope=d.focused?"锁定对话":"全部项目";
+        string state=s.failed || s.Late(now)?"数据待核实":s.busy?"刷新中":d.end>0?"已结束":"计量中";
+        Text(g,scope+" · "+state,25,96,161,12,s.failed || s.Late(now)?Amber:Muted,false,StringAlignment.Near);
+        Text(g,Stats.Duration(d.start,d.end,now),189,96,86,13,White,true,StringAlignment.Far,true);
+        string total=d.total.HasValue?d.total.Value.ToString("N0",Inv)+" Token":"等待对话关联";
+        Text(g,total,25,119,250,21,d.total.HasValue?White:Amber,true,StringAlignment.Near,d.total.HasValue);
+        Text(g,d.Interval,25,141,250,12,Muted,false,StringAlignment.Near,true);
+        if (!d.total.HasValue) {
+            Text(g,"暂时无法匹配锁定的对话",25,162,250,12,Muted,false,StringAlignment.Near);
+            return;
+        }
+        long net=d.fresh+d.output;
+        string count=d.count.ToString("N0",Inv)+" 笔响应";
+        if (ui.compact) {
+            Text(g,count+"  ·  去缓存 "+net.ToString("N0",Inv),25,162,250,12,Mint,true,StringAlignment.Near);
+            return;
+        }
+        Composition(g,158,d.fresh,d.cached,d.output);
+        var rate=MeterDetail.Rate(d.total.Value,d.start,d.end==0?now*1000:d.end);
+        string[] labels={"去缓存用量","平均每分钟","其中推理输出","单笔峰值"};
+        string[] values={net.ToString("N0",Inv),rate.HasValue?rate.Value.ToString("N0",Inv):"未满 1 分钟",
+                         d.reasoning.ToString("N0",Inv),d.peak.ToString("N0",Inv)};
+        for (int i=0;i<4;i++) {
+            int x=25+i%2*132, y=229+i/2*43;
+            Text(g,labels[i],x,y,118,11.5f,Muted,false,StringAlignment.Near);
+            Text(g,values[i],x,y+18,118,15,i==0?Mint:White,true,StringAlignment.Near);
+        }
+        Text(g,d.count==0?"这段时间暂无响应":count+"  ·  均速含等待时间",25,323,250,12,Muted,false,StringAlignment.Near);
+    }
+
     static void Responses(Graphics g, Stats s, Options o, CardState ui) {
         bool selected=o.chart<0 && o.metric==Options.Latest;
         bool reading=ui.review!=null && s.Last!=null;
@@ -894,19 +1196,7 @@ static class OrbArt {
         Text(g,reading?"正在回看":"最近一笔",25,138,109,12,reading?Lilac:Mint,true,StringAlignment.Near);
         Text(g,Stats.Clock(last.at/1000,"HH:mm:ss"),140,138,135,12,Muted,false,StringAlignment.Far,true);
         Text(g,last.total.ToString("N0",Inv)+" Token",25,161,250,21,White,true,StringAlignment.Near,true);
-        long[] parts={last.fresh,last.cached,last.output};
-        string[] labels={"未缓存输入","缓存输入","输出"};
-        Color[] palette={Blue,Mint,Amber};
-        double sum=(double)parts[0]+parts[1]+parts[2];
-        float left=25;
-        for(int i=0;i<3;i++){
-            float width=sum==0 ? 0 : (float)(250*parts[i]/sum);
-            if(width>0) Round(g,palette[i],left,181,width,5,2);
-            left+=width;
-            int x=25+i*86;
-            Text(g,labels[i],x,199,78,11,Muted,false,StringAlignment.Near);
-            Text(g,parts[i].ToString("N0",Inv),x,217,78,13,palette[i],true,StringAlignment.Near,true);
-        }
+        Composition(g,181,last.fresh,last.cached,last.output);
         if (s.latest.Length==1) {
             Text(g,"近 1 小时仅此一笔",20,281,260,12,Muted);
             return;
@@ -968,12 +1258,17 @@ static class OrbArt {
         Round(g,Color.FromArgb(24,32,59),5,4,CardW-10,ui.Height-10,15);
         bool warning=s.failed || s.Late(now);
         Round(g,warning ? Amber : s.busy ? Color.CornflowerBlue : Mint,19,15,7,7,4);
-        Text(g,ui.checks?"刷新记录":"Codex Meter",33,18,106,14,White,true,StringAlignment.Near,!ui.checks);
+        bool overlay=ui.checks || ui.tasks;
+        Text(g,ui.Comparing?"计量对比":ui.tasks?"计量详情":ui.checks?"刷新记录":"Codex Meter",33,18,106,14,White,true,StringAlignment.Near,!overlay);
         bool hover=ui.hot==CardAction.Checks;
         if (hover) Round(g,Color.FromArgb(30,Mint),15,26,123,19,6);
-        string status=ui.checks ? "‹  返回小窗" : hover ? "查看刷新记录  ›" : ui.StatusLine(s,now)+"  ›";
-        Text(g,status,ui.checks?20:22,36,114,11.5f,ui.checks || hover ? Mint : warning ? Amber : ui.Confirmed(now)?Mint:Muted,false,StringAlignment.Near);
+        string status=ui.Comparing ? "‹  返回详情" : overlay ? "‹  返回小窗" : hover ? "查看刷新记录  ›" : ui.StatusLine(s,now)+"  ›";
+        Text(g,status,overlay?20:22,36,114,11.5f,overlay || hover ? Mint : warning ? Amber : ui.Confirmed(now)?Mint:Muted,false,StringAlignment.Near);
         Controls(g,s,now,saved,ui);
+        if (ui.tasks) {
+            Tasks(g,s,now,ui);
+            return;
+        }
         if (ui.checks) {
             Checks(g,s,now,ui);
             return;
@@ -1342,6 +1637,7 @@ sealed class OrbForm : Form {
     Rectangle card;
     CardAction pressed;
     ResponseUsage pressedRow;
+    long pressedTask;
     string pressedCommand;
     Stats stats;
     Point anchor, faceOffset;
@@ -1489,8 +1785,29 @@ sealed class OrbForm : Form {
         Close();
     }
 
+    void SetTaskView(bool open) {
+        ui.tasks=open;
+        ui.taskStart=ui.compareStart=0;
+        ui.compareMetric=CardAction.CompareTotal;
+        ui.taskReady=false;
+        ui.starts=new long[0];
+        ui.checks=false;
+        ui.bar=-1;
+        ui.hot=CardAction.None;
+        Send(open?"inspect:0":"inspect:close");
+    }
+
+    void RequestTasks() {
+        ui.taskReady=false;
+        ui.hot=CardAction.None;
+        string start=ui.taskStart.ToString(CultureInfo.InvariantCulture);
+        Send(ui.Comparing ? "compare:"+start+":"+ui.compareStart.ToString(CultureInfo.InvariantCulture) :
+                            "inspect:"+start);
+    }
+
     internal void TogglePanel() {
         expanded=!expanded;
+        if (!expanded && ui.tasks) SetTaskView(false);
         if (!expanded) ui.review=null;
         ui.bar=-1;
         ui.hot=CardAction.None;
@@ -1512,8 +1829,35 @@ sealed class OrbForm : Form {
 
     internal void Command(CardAction action, string expected=null) {
         if (stats==null) return;
-        if (ui.checks && ui.Bounds(action).IsEmpty) return;
+        if ((ui.checks || ui.tasks) && ui.Bounds(action).IsEmpty) return;
         switch (action) {
+            case CardAction.Tasks:
+                SetTaskView(!ui.tasks);
+                break;
+            case CardAction.CompareTotal:
+            case CardAction.CompareNet:
+            case CardAction.ComparePace:
+                if (!ui.Comparing) return;
+                ui.compareMetric=action;
+                break;
+            case CardAction.Compare:
+            case CardAction.SwapTasks:
+            case CardAction.OlderTask:
+            case CardAction.NewerTask:
+            case CardAction.CurrentTask:
+                long target=ui.TaskTarget(action);
+                if (target<0) return;
+                if (action==CardAction.Compare) {
+                    // Freeze both starts even if a new timer is created in the dashboard.
+                    ui.taskStart=ui.starts[ui.TaskIndex];
+                    ui.compareStart=target;
+                } else if (action==CardAction.SwapTasks) {
+                    ui.compareStart=ui.taskStart;
+                    ui.taskStart=target;
+                } else if (ui.Comparing) ui.compareStart=target;
+                else ui.taskStart=target;
+                RequestTasks();
+                break;
             case CardAction.Meter:
                 if (stats.meterIssue || ui.waiting || (debounce.IsRunning && debounce.ElapsedMilliseconds<650)) return;
                 if (expected!=stats.TimerCommand()) { ui.notice="计量状态已变化，请重试"; break; }
@@ -1526,6 +1870,13 @@ sealed class OrbForm : Form {
                 if (!stats.queued) { ui.notice=null; ui.requested=true; ui.confirmed=0; Send("refresh"); }
                 break;
             case CardAction.Checks:
+                if (ui.Comparing) {
+                    ui.compareStart=0;
+                    if (ui.TaskIndex==0) ui.taskStart=0;
+                    RequestTasks();
+                    break;
+                }
+                if (ui.tasks) { SetTaskView(false); break; }
                 ui.checks=!ui.checks;
                 ui.hot=CardAction.None;
                 ui.bar=-1;
@@ -1646,7 +1997,7 @@ sealed class OrbForm : Form {
         var follow=new ToolStripMenuItem("计量时显示本次用量") {Checked=options.follow};
         follow.Click+=delegate {options.follow=!options.follow; Save(); Render();};
         menu.Items.Add(follow);
-        var changes=new ToolStripMenuItem("累计用量显示增量") {Checked=options.showChange};
+        var changes=new ToolStripMenuItem("累计和计量显示增量") {Checked=options.showChange};
         changes.Click+=delegate {options.showChange=!options.showChange; Save(); Render();};
         menu.Items.Add(changes);
         var exact=new ToolStripMenuItem("悬停查看精确用量") {Checked=options.exactOnHover};
@@ -1655,7 +2006,7 @@ sealed class OrbForm : Form {
         if (stats!=null) {
             string expected=stats.TimerCommand();
             var measure=new ToolStripMenuItem(stats.Running?"结束计量":"开始计量（全部项目）") {
-                Enabled=!stats.meterIssue && !ui.waiting };
+                Enabled=!stats.meterIssue && !ui.waiting && !ui.Historical && !ui.Comparing };
             measure.Click+=delegate {Command(CardAction.Meter,expected);};
             menu.Items.Add(measure);
             menu.Items.Add(expanded?"收起小窗":"展开小窗",null,delegate {TogglePanel();});
@@ -1710,6 +2061,7 @@ sealed class OrbForm : Form {
         Point local=ui.Local(card,e.Location);
         pressed=ui.Hit(local);
         pressedRow=ui.Prior(pressed);
+        pressedTask=ui.TaskTarget(pressed);
         if (!CardState.CanDrag(local,pressed)) {
             pressedCommand=pressed==CardAction.Meter ? stats.TimerCommand() : null;
             Capture=true;
@@ -1769,8 +2121,9 @@ sealed class OrbForm : Form {
             CardAction action=pressed;
             pressed=CardAction.None;
             Capture=false;
-            // A new response can shift the list between press and release.
+            // A new response or measurement can shift the list during a press.
             if (action!=CardAction.None && action==ui.Hit(ui.Local(card,e.Location)) &&
+                pressedTask==ui.TaskTarget(action) &&
                 (pressedRow==null || pressedRow.Matches(ui.Prior(action))))
                 Command(action,pressedCommand);
             pressedRow=null;

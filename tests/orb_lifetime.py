@@ -43,7 +43,11 @@ def soak(data, current, api, instance):
             event=dict(type="token_usage_record",timestamp=datetime.now().astimezone().isoformat(),
                        payload=dict(response_id="steady-"+str(i),model="demo",thread_id="abc",
                                     usage=dict(input_tokens=100,output_tokens=20,total_tokens=120)))
-            row=(json.dumps(event)+"\n").encode()
+            # Half of the writes put the type after the payload, outside the
+            # old fixed-prefix filter. All writes arrive in two pieces.
+            row=(json.dumps(event,sort_keys=i%2==0)+"\n").encode()
+            if i%2==0:
+                assert row.index(b'"token_usage_record"')>160
             writer.write(row[:60])
             time.sleep(.15)
             writer.write(row[60:])
@@ -114,7 +118,7 @@ def main():
             orb = api("orb",action="open",marker=secrets.token_hex(16))
             assert orb["active"] and not orb["minimized"]
             original=api("status")
-            assert marker.with_suffix(".version").read_text("ascii")=="1.16.0"
+            assert marker.with_suffix(".version").read_text("ascii")=="1.18.0"
             instance=original["instance"]
             seen={instance}
             for _ in range(2):
