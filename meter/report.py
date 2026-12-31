@@ -12,6 +12,7 @@ from indexer import connect
 from parse import clean
 
 DEFAULTS = dict(theme="light", refresh=30, private=False, rates={}, budget=0, unit="compact")
+REFRESH_INTERVALS = (0, 5, 15, 30, 60, 300)
 KINDS = ["主会话", "子代理", "自动审核"]
 COUNTERS = ("bad", "repeat", "inherited", "resets", "fallback", "baseline", "anomaly", "direct", "pairs", "context")
 
@@ -20,9 +21,9 @@ def preferences(obj):
     result = DEFAULTS.copy()
     if not isinstance(obj, dict):
         raise ValueError("设置格式不正确")
-    for key, allowed in dict(theme=["light","dark","system"], refresh=[0,5,15,30,60,300],
+    for key, allowed in dict(theme=["light","dark","system"], refresh=REFRESH_INTERVALS,
                              unit=["compact","full","cn"]).items():
-        if obj.get(key) in allowed:
+        if obj.get(key) in allowed and (key!="refresh" or type(obj[key]) is int):
             result[key] = obj[key]
     result["private"] = obj.get("private") is True
     budget = obj.get("budget",0)

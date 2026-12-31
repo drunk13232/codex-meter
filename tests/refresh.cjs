@@ -83,6 +83,18 @@ async function run(){
     await page.waitForFunction(()=>document.querySelector('.kpi strong')?.textContent==='315')
     assert.equal(requests,2)
     console.log('PASS · interrupted IME on navigation, original panel updated to 275 automatically and 315 after manual refresh')
+    // The orb can change the refresh interval and ask for a scan while
+    // settings is open. Only the diagnostics section normally gets replaced.
+    await click('aside [data-action=settings]')
+    await page.waitForSelector('#refresh')
+    assert.equal(await page.locator('#refresh').inputValue(),'0')
+    const updated=page.waitForResponse(r=>r.url()===base+'api/data')
+    prefs.refresh=15
+    total=310;version++
+    await updated
+    await page.waitForTimeout(300)
+    assert.equal(await page.locator('#refresh').inputValue(),'15')
+    console.log('PASS · settings follows a simultaneous interval and index change from the orb')
     assert.deepEqual(errors,[])
     console.log('PASS · queued manual refresh keeps orb controls, migration export guard, live transition, IME composition events and horizontal scroll on refresh')
   }finally{await browser.close()}

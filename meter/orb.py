@@ -18,8 +18,9 @@ from report import _metadata, conversations
 
 
 class RecentUsage:
-    """All four charts and their preceding intervals share one rolling index."""
-    WINDOWS = ((5, 10), (15, 15), (60, 12), (300, 15))  # minutes, bars
+    """All charts, measures and their preceding intervals share one rolling index."""
+    # The first four positions are also persisted in orb.json.
+    WINDOWS = ((5, 10), (15, 15), (60, 12), (300, 15), (1, 12))  # minutes, bars
     LOOKBACK = 2 * max(minutes for minutes, _ in WINDOWS) * 60_000
 
     def __init__(self, now, timer=(), inspected=(), reference=()):
@@ -29,6 +30,8 @@ class RecentUsage:
         self.reference = reference
         self.times = array("q")
         self.sums = array("q", [0])
+        self.net = array("q", [0])
+        self.output = array("q", [0])
         self.responses = deque(maxlen=5)
 
     def load(self, db):
@@ -41,6 +44,8 @@ class RecentUsage:
                   AND ms>=?1 ORDER BY ms,fid,seq""", (start,)):
             self.times.append(ms)
             self.sums.append(self.sums[-1] + total)
+            self.net.append(self.net[-1] + max(0, inp-cache) + out)
+            self.output.append(self.output[-1] + out)
             if self.since-3600000 <= ms < self.since:
                 self.responses.appendleft(dict(at=ms,total=total,fresh=max(0,inp-cache),cached=cache,output=out))
 
@@ -55,10 +60,15 @@ class RecentUsage:
         for minutes, count in self.WINDOWS:
             length = minutes * 60_000
             step = length // count
-            previous = self.sums[bisect_left(self.times, now - 2 * length)]
-            cuts = [self.sums[bisect_left(self.times, now - i * step)] for i in range(count, -1, -1)]
-            result.append(dict(minutes=minutes, previous=cuts[0] - previous,
-                               bars=[b - a for a, b in zip(cuts, cuts[1:])]))
+            previous = bisect_left(self.times, now - 2 * length)
+            cuts = [bisect_left(self.times, now - i * step) for i in range(count, -1, -1)]
+            intervals = list(zip(cuts, cuts[1:]))
+            frame = dict(minutes=minutes, counts=[b-a for a,b in intervals])
+            for sums, bars, prior in ((self.sums,"bars","previous"), (self.net,"netBars","netPrevious"),
+                                      (self.output,"outputBars","outputPrevious")):
+                frame[bars] = [sums[b] - sums[a] for a,b in intervals]
+                frame[prior] = sums[cuts[0]] - sums[previous]
+            result.append(frame)
         return result
 
     def needs_reload(self, now):
@@ -127,6 +137,7 @@ def snapshot(index, today, recent=None, *, series=None):
             # Page changes do not alter the rolling windows. Reuse only the
             # same revision's immutable series, never stale task aggregates.
             recent.times, recent.sums, recent.responses = series.times, series.sums, series.responses
+            recent.net, recent.output = series.net, series.output
         elif recent is not None:
             recent.load(db)
         month, total, fresh, inp, cached, out, reason, count, active, peak, last = db.execute("""
@@ -257,13 +268,19 @@ class OrbHost:
                         result["minimized"] = event == b"linked"
                         ready.set()
                         continue
-                    if event == b"refresh":
+                    if event == b"reread":
+                        s.queue_sync(reread=True)
+                    elif event == b"refresh":
                         s.queue_sync()
                     reply = None
+                    interval_reply = None
                     command = re.fullmatch(rb"timer:(start|stop):(\d{1,14})", event)
+                    interval = re.fullmatch(rb"interval:(\d{1,3}):(\d{1,3})",event)
                     inspect = re.fullmatch(rb"inspect:(close|\d{1,14})",event)
                     compare = re.fullmatch(rb"compare:(\d{1,14}):(\d{1,14})",event)
-                    if inspect:
+                    if interval:
+                        interval_reply = s.set_interval(int(interval[1]),int(interval[2]))
+                    elif inspect:
                         inspect_start = None if inspect[1]==b"close" else int(inspect[1])
                         compare_start = None
                     elif compare:
@@ -276,7 +293,7 @@ class OrbHost:
                             reply = "changed"
                         except OSError:
                             reply = "write"
-                    elif event not in (b"tick", b"refresh", b"init"):
+                    elif event not in (b"tick", b"refresh", b"reread", b"init"):
                         break
                     entries, timer_issue = s.timer_state()
                     timer = entries[0] if entries else ()
@@ -316,6 +333,9 @@ class OrbHost:
                     payload = dict(data, updated=st["updated"], busy=st["busy"] or queued, queued=queued,
                                    scanStarted=st.get("started",0) if st["busy"] else 0,
                                    startFailed=st.get("startFailed",False),
+                                   rereading=st.get("rereading",False) or getattr(s,"reread_queued",False),
+                                   rereadCount=st.get("rereadCount"), failedFiles=st["failed"],
+                                   partial=bool(st["failed"] and not st["error"] and recent is not None),
                                    refreshSeconds=s.prefs["refresh"], latest=recent.latest(now) if recent else None,
                                    budget=s.prefs.get("budget", 0),
                                    windows=recent.windows(now) if recent else None,
@@ -332,9 +352,11 @@ class OrbHost:
                             payload["restoredLink"] = resume
                     if reply:
                         payload["meterReply"] = reply
+                    if interval_reply:
+                        payload["intervalReply"] = interval_reply
                     # Always acknowledge an explicit page selection. A task
                     # evicted since the last frame can resolve to that same page.
-                    if not reply and not inspect and not compare and payload == previous:
+                    if not reply and not inspect and not compare and event==b"tick" and payload == previous:
                         continue
                     child.stdin.write((json.dumps(payload, allow_nan=False)+"\n").encode("ascii"))
                     child.stdin.flush()

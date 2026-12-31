@@ -313,7 +313,7 @@ class TestIndex(unittest.TestCase):
     def test_orb_trend_and_previous_interval_match_activity(self):
         end=NOW.replace(hour=0,minute=2)
         ms=int(end.timestamp()*1000)
-        spans=((5,10),(15,15),(60,12),(300,15))
+        spans=((5,10),(15,15),(60,12),(300,15),(1,12))
         points={0,1,-1}
         for minutes,count in spans:
             width=minutes*60000
@@ -336,17 +336,48 @@ class TestIndex(unittest.TestCase):
             return sum(row[7] for row in activity(self.index,start,stop)["rows"])
         for t in (ms,ms+1,ms+300001,ms+36000001):
             frames=recent.windows(t)
-            self.assertEqual(len(frames),4)
-            for frame,(minutes,count) in zip(frames,spans):
-                self.assertEqual(set(frame),{"minutes","bars","previous"})
+            self.assertEqual(len(frames),len(spans))
+            for frame,(minutes,count) in zip(frames,spans,strict=True):
+                self.assertEqual(set(frame),{"minutes","bars","previous","netBars","netPrevious",
+                                             "outputBars","outputPrevious","counts"})
                 self.assertEqual(frame["minutes"],minutes)
                 width=minutes*60000
                 step=width//count
                 expected=[exact(a,a+step) for a in range(t-width,t,step)]
                 self.assertEqual(frame["bars"],expected)
                 self.assertEqual(frame["previous"],exact(t-width*2,t-width))
+                self.assertEqual(frame["netBars"],expected)
+                self.assertEqual(frame["netPrevious"],frame["previous"])
+                self.assertEqual(frame["outputBars"],[0]*count)
+                self.assertEqual(frame["outputPrevious"],0)
+                self.assertEqual(sum(frame["counts"]),sum(t-width<=ms+p<t for p in points))
             self.assertEqual(sum(frames[0]["bars"]),frames[2]["bars"][-1])
             self.assertEqual(sum(frames[1]["bars"]),sum(frames[2]["bars"][-3:]))
+
+    def test_minute_trends_share_boundaries_with_latest_and_keep_earlier_period(self):
+        self.f.write_bytes(self.meta+record("prior",usage(100,25,15),None,0)+
+                           record("first",usage(60,60,0),None,60)+
+                           record("recent",usage(130,30,45,12),None,115)+
+                           record("tie",usage(20,40,5),None,115)+
+                           record("future",usage(100),None,120))
+        self.scan()
+        now=int(NOW.timestamp()*1000)+120000
+        recent=RecentUsage(now)
+        snapshot(self.index,NOW.date(),recent)
+        minute=recent.windows(now)[4]
+        self.assertEqual(minute["bars"],[60]+[0]*10+[200])
+        self.assertEqual(minute["counts"],[1]+[0]*10+[2])
+        self.assertEqual(minute["netBars"],[0]*11+[150])
+        self.assertEqual(minute["outputBars"],[0]*11+[50])
+        self.assertEqual((minute["previous"],minute["netPrevious"],minute["outputPrevious"]),(115,90,15))
+        self.assertEqual(sum(recent.windows(now+1)[4]["bars"]),300)
+        self.assertEqual(sum(recent.windows(now+60001)[4]["counts"]),0)
+        # A page selection on the same index may reuse all three series.
+        copied=RecentUsage(now,inspected=(now-60000,now))
+        snapshot(self.index,NOW.date(),copied,series=recent)
+        self.assertEqual(copied.windows(now),recent.windows(now))
+        self.assertIs(copied.net,recent.net)
+        self.assertIs(copied.output,recent.output)
 
     def test_orb_expiry_while_idle_and_clock_rollback(self):
         self.f.write_bytes(self.meta+self.ctx+record("first",usage(100),usage(100),sec=0))
@@ -638,6 +669,58 @@ class TestIndex(unittest.TestCase):
         self.f.unlink()
         self.assertEqual(self.scan(),(3,390))
 
+    def test_identified_usage_during_flat_checkpoint_without_replaying_pairs(self):
+        ceiling=usage(120)
+        self.f.write_bytes(self.meta+record("a",usage(120),ceiling)+checkpoint(ceiling,usage(120)))
+        self.assertEqual(self.scan(),(1,120))
+        with self.f.open("ab",buffering=0) as writer:
+            for i,(ident,n,expected) in enumerate((("b",80,(2,200)),("c",90,(3,290)),
+                                                   ("c",90,(3,290)),("b",80,(3,290))),2):
+                writer.write(record(ident,usage(n),ceiling,i)+checkpoint(ceiling,usage(n),i))
+                self.assertEqual(self.scan(),expected)
+            # Anonymous or cumulative-only repeats are still snapshots.
+            writer.write(record("",usage(80),ceiling)+record("no-usage",None,ceiling))
+            self.assertEqual(self.scan(),(3,290))
+            writer.write(record("d",usage(50),usage(340))+checkpoint(usage(340),usage(50)))
+            self.assertEqual(self.scan(),(4,340))
+        self.assertEqual(self.scan(True),(4,340))
+
+    def test_invalid_metadata_cannot_stop_other_writers(self):
+        odd=self.root/"odd.jsonl"
+        odd.write_bytes(b'{"type":"session_meta","payload":{"cwd":"x\\ud800"}}\n'+
+                        line("event_msg",dict(type="token_count",info=dict(
+                             model_context_window=10**35,total_token_usage=usage(35))))+
+                        record("broken-title",usage(15),None).replace(b'test-model',b'test-\\ud800'))
+        self.f.write_bytes(self.meta+record("first",usage(20),None))
+        self.assertEqual(self.scan(),(3,70))
+        self.assertFalse(self.index.status["failed"])
+        self.data["models"][0].encode("utf-8")
+        with self.f.open("ab",buffering=0) as writer:
+            writer.write(record("next",usage(25),None))
+            self.assertEqual(self.scan(),(4,95))
+
+    def test_file_save_failure_preserves_previous_rows_and_unblocks_others(self):
+        from indexer import save
+        other=self.root/"other.jsonl"
+        other.write_bytes(record("old",usage(30),None))
+        self.f.write_bytes(record("active",usage(100),None))
+        self.assertEqual(self.scan(),(2,130))
+        other.write_bytes(record("replacement",usage(80),None))
+        with self.f.open("ab") as writer:
+            writer.write(record("append",usage(20),None))
+        def fail_after_write(c,key,item,result,root):
+            save(c,key,item,result,root)
+            if item[0]==other:
+                raise OverflowError("cannot bind")
+        with patch("indexer.save",side_effect=fail_after_write):
+            self.assertEqual(self.scan(),(3,150))
+            self.assertEqual(self.index.status["failed"],1)
+            self.assertFalse(self.index.status["error"])
+            self.assertEqual(self.scan(),(3,150))
+        self.assertEqual(self.scan(),(3,200))
+        self.assertFalse(self.index.status["failed"])
+        self.assertEqual(self.scan(True),(3,200))
+
     def test_old_checkpoint_recovers_skipped_rows_once_when_log_grows(self):
         first=record("first",usage(20),None)
         hidden=line("token_usage_record",dict(response_id="missed",usage=usage(31),padding="x"*500),
@@ -708,6 +791,30 @@ class TestIndex(unittest.TestCase):
         self.assertFalse(self.index.status["busy"] or self.index.lock.locked())
         self.assertIn("close failed",self.index.status["error"])
         self.assertEqual(self.scan(),(1,78))
+
+    def test_orb_interval_changes_preserve_preferences_and_handle_write_failures(self):
+        with Dashboard(self.home,self.index.db.parent,headless=True) as service:
+            service.update_prefs(dict(private=True, refresh=0, budget=12345, rates={"test":[1,2,3]}))
+            self.assertEqual(service.set_interval(0,7),"changed")
+            with patch("server.store_prefs",side_effect=PermissionError):
+                self.assertEqual(service.set_interval(0,5),"write")
+            self.assertFalse(service.sync_queued)
+            self.assertEqual(service.prefs["refresh"],0)
+            self.assertEqual(service.set_interval(0,5),"ok")
+            self.assertTrue(service.sync_queued)
+            service.update_prefs({"theme":"dark"})
+            self.assertEqual(service.set_interval(0,30),"changed")
+            stored=load_prefs(service.data)
+            self.assertEqual(stored,service.prefs)
+            self.assertEqual(stored["refresh"],5)
+            self.assertEqual(stored["theme"],"dark")
+            self.assertTrue(stored["private"])
+            self.assertEqual(stored["rates"],{"test":[1,2,3]})
+            self.assertEqual(stored["budget"],12345)
+            service.sync_queued=False
+            self.assertEqual(service.set_interval(5,0),"ok")
+            self.assertFalse(service.sync_queued)
+            self.assertEqual(load_prefs(service.data)["refresh"],0)
 
     def test_busy_manual_refresh_runs_once_after_scan(self):
         with Dashboard(self.home,self.index.db.parent,headless=True) as service:
@@ -874,6 +981,94 @@ class TestIndex(unittest.TestCase):
         with self.f.open("ab") as writer:
             writer.write(record("def",usage(100),usage(556)))
         self.assertEqual(self.scan(),(2,556))
+
+    def test_last_usage_probe_behind_tool_output_in_place_then_growing(self):
+        padding=line("response_item",dict(text="SECRET_BODY"*700))
+        event=record("active",usage(175),usage(175))
+        for extra in (b"",b" "*9000):
+            for suffix in (b"",b'{"type":"partial"'):
+                with self.subTest(size=len(extra),tail=bool(suffix)):
+                    original=self.meta+padding+event[:-1]+extra+b"\r\n"+padding+suffix
+                    self.f.write_bytes(original)
+                    self.assertEqual(self.scan(True),(1,175))
+                    before=self.f.stat()
+                    corrected=original.replace(b"175",b"225")
+                    self.f.write_bytes(corrected)
+                    os.utime(self.f,ns=(before.st_atime_ns,before.st_mtime_ns))
+                    self.assertEqual(self.scan(),(1,225))
+                    self.assertEqual(snapshot(self.index,NOW.date())["today"],225)
+                    self.assertEqual(self.scan(),(1,225))
+                    self.assertEqual(self.index.status["changed"],0)
+                    # Detect an edit to the earlier response even if more rows
+                    # arrived before the next poll. It must not resume at EOF.
+                    self.f.write_bytes(original+b"}\n"+record("next",usage(40),usage(215)))
+                    self.assertEqual(self.scan(),(2,215))
+                    with closing(connect(self.index.db)) as db:
+                        state=db.execute("SELECT state FROM files").fetchone()[0]
+                        self.assertNotIn("SECRET_BODY",state)
+                        self.assertLess(len(state),2048)
+
+    def test_damaged_archive_does_not_hide_new_data_on_the_orb(self):
+        bad=self.root/"bad.jsonl.zst"
+        bad.write_bytes(b"not a zstd frame")
+        self.f.write_bytes(record("start",usage(110,20,10),None,0))
+        self.assertEqual(self.scan(),(1,120))
+        stamp=int(NOW.timestamp()*1000)+5000
+        with Dashboard(self.home,self.index.db.parent,headless=True) as service:
+            host=service.orb
+            child=host.child=MagicMock()
+            child.poll.return_value=0
+            def changes():
+                service.index.start(background=False)
+                yield b"init"
+                with self.f.open("ab") as stream:
+                    stream.write(record("next",usage(140,30,15),None,1))
+                service.index.start(background=False)
+                yield b"tick"
+                bad.write_bytes(zstd.compress(record("restored",usage(40),None,2)))
+                service.index.start(background=False)
+                yield b"tick"
+            child.stdout.__iter__.return_value=changes()
+            with patch("orb.now_ms",return_value=stamp):
+                host._serve(child,"a"*32,Event(),{})
+            frames=[json.loads(c.args[0]) for c in child.stdin.write.call_args_list]
+        self.assertEqual([f["partial"] for f in frames],[True,True,False])
+        self.assertEqual([f["failedFiles"] for f in frames],[1,1,0])
+        self.assertEqual([f["failed"] for f in frames],[True,True,False])
+        self.assertEqual([f["today"] for f in frames],[120,275,315])
+        self.assertEqual([sum(f["windows"][4]["netBars"]) for f in frames],[100,225,265])
+
+    def test_queued_reread_forces_only_three_most_recent_plain_logs(self):
+        padding=line("response_item",dict(text="x"*3000))
+        raw=padding+record("old",usage(175),None)+record("last",usage(15),None)+padding
+        files=[self.root/f"active-{i}.jsonl" for i in range(5)]
+        for i,path in enumerate(files):
+            path.write_bytes(raw)
+            os.utime(path,(1000000000+i,)*2)
+        (self.root/"packed.jsonl.zst").write_bytes(zstd.compress(record("packed",usage(10),None)))
+        (self.root/"empty.jsonl").write_bytes(b"")
+        self.assertEqual(self.scan(),(11,960))
+        for i,path in enumerate(files):
+            path.write_bytes(raw.replace(b"175",b"225"))
+            os.utime(path,(1000000000+i,)*2)
+        self.assertEqual(self.scan(),(11,960))
+        with Dashboard(self.home,self.index.db.parent,headless=True) as service:
+            service.prefs["refresh"]=0
+            service.queue_sync(reread=True)
+            service.queue_sync()
+            with service.index.lock:
+                service.service_actions()
+                self.assertTrue(service.reread_queued and service.sync_queued)
+            with patch("indexer.scan_file",wraps=scan_file) as scans:
+                service.service_actions()
+                self.assertTrue(service.index.lock.acquire(timeout=5))
+                service.index.lock.release()
+                self.assertEqual({c.args[0][0] for c in scans.call_args_list},set(files[-3:]))
+                self.assertTrue(all(c.args[0][3] is None for c in scans.call_args_list))
+            self.assertFalse(service.reread_queued or service.sync_queued)
+            self.assertEqual(service.index.status["rereadCount"],3)
+            self.assertEqual(snapshot(service.index,NOW.date())["today"],1110)
+        self.assertEqual(self.scan(True),(11,1210))
 
     def test_bounded_rotating_log_checks(self):
         from parse import marker

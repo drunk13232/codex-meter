@@ -20,7 +20,8 @@ def open_writer_refresh(build, data):
     home=data/"live"
     log=home/"sessions"/"active.jsonl"
     log.parent.mkdir(parents=True)
-    log.write_bytes(b"{}\n")
+    padding=b'{"type":"response_item","payload":"'+b"x"*4096+b'"}\n'
+    log.write_bytes(padding)
     at=datetime.now().astimezone().replace(hour=12,minute=0,second=0,microsecond=0)
     with Dashboard(home,data,headless=True) as app, patch("orb.now_ms",return_value=int(at.timestamp()*1000)+1):
         app.prefs["refresh"]=0
@@ -30,14 +31,15 @@ def open_writer_refresh(build, data):
                 event=dict(type="token_usage_record",timestamp=at.isoformat(),
                            payload=dict(response_id="response-"+str(i),usage=dict(input_tokens=100,output_tokens=20)))
                 writer.write((json.dumps(event)+"\n").encode())
+            writer.write(padding)
             child=app.orb.child=subprocess.Popen([str(build/"OrbTests.exe"),"--refresh-test"],
                 creationflags=subprocess.CREATE_NO_WINDOW,env=dict(os.environ,METER_DATA=str(data)),
                 stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
             worker=threading.Thread(target=app.orb._serve,args=(child,"f"*32,threading.Event(),{}),daemon=True)
             worker.start()
             try:
-                injected=False
-                until=time.monotonic()+12
+                injected=corrected=False
+                until=time.monotonic()+18
                 while child.poll() is None and time.monotonic()<until:
                     if app.sync_queued and not injected:
                         # Simulate a transient worker allocation failure on the
@@ -47,17 +49,31 @@ def open_writer_refresh(build, data):
                         injected=True
                         assert app.index.status["startFailed"] and not app.index.lock.locked()
                     else:
+                        if app.sync_queued and not corrected and app.index.status["changed"]==1:
+                            # Change a response outside all three probe regions.
+                            # The writer stays open and the stamp stays identical.
+                            old=log.stat()
+                            data_bytes=log.read_bytes()
+                            offset=data_bytes.index(b'"input_tokens": 100')+len(b'"input_tokens": ')
+                            with log.open("r+b",buffering=0) as stream:
+                                stream.seek(offset)
+                                stream.write(b"125")
+                            os.utime(log,ns=(old.st_atime_ns,old.st_mtime_ns))
+                            assert log.stat().st_mtime_ns==old.st_mtime_ns
+                            corrected=True
                         app.service_actions()
                     time.sleep(.05)
                 assert child.wait(timeout=1)==0,child.stderr.read().decode(errors="replace")
-                assert injected and not app.index.status["startFailed"]
-                assert app.index.status["changed"]==1 and not app.restarting.is_set()
+                assert injected and corrected and not app.index.status["startFailed"]
+                assert app.index.status["changed"]==0 and not app.restarting.is_set()
+                assert json.loads((data/"settings.json").read_text("utf-8"))["refresh"]==0
+                assert app.prefs["refresh"]==0 and not app.sync_queued
             finally:
                 app.orb.close()
                 worker.join(timeout=5)
                 child.stderr.close()
             assert not worker.is_alive()
-        print("PASS - compact refresh -> failed worker -> retry on same service -> 480 in both native metrics")
+        print("PASS - compact worker retry, 480 -> hidden correction -> reread 505, manual -> 5s -> manual")
 
 
 def comparison_refresh(build, data):

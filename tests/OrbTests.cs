@@ -23,6 +23,7 @@ static class OrbTests {
     [STAThread]
     static int Main(string[] args) {
         try {
+            if (Array.IndexOf(args,"--replay-test")>=0) return ReplayTest();
             if (Array.IndexOf(args,"--refresh-test")>=0) return RefreshTest();
             if (Array.IndexOf(args,"--comparison-test")>=0) return ComparisonTest();
             return Array.IndexOf(args,"--pipe-test")>=0 ? PipeTest() : Verify();
@@ -32,6 +33,67 @@ static class OrbTests {
             Console.Error.WriteLine(ex.StackTrace);
             return 1;
         }
+    }
+
+    // Replay the ordinary private frames in a single HWND. Compare just the
+    // numeric region, so a moving clock or sparkline cannot fake an update.
+    static int ReplayTest() {
+        var json=new JavaScriptSerializer();
+        string root=Environment.GetEnvironmentVariable("METER_DATA");
+        var options=new Options {chart=4,chartMeasure=1,chartRate=true,follow=false};
+        Check(options.Save(Path.Combine(root,"orb.json")),"isolated rate preferences");
+        var pixels=new int[76*22];
+        int frames=0, days=0, inDay=0;
+        long today=0;
+        string day=null;
+        using (var form=new OrbForm(true,root)) {
+            IntPtr handle=form.Handle;
+            string line;
+            while ((line=Console.ReadLine())!=null) {
+                var s=json.Deserialize<Stats>(line);
+                long now=s.updated/1000;
+                string date=Stats.Clock(now,"yyyyMMdd");
+                if (date!=day) {
+                    day=date;
+                    today=inDay=0;
+                    days++;
+                }
+                int total=100+frames%317;
+                today+=total;
+                inDay++;
+                form.Apply(s);
+                if (frames==0) {
+                    form.TogglePanel();
+                    form.Command(CardAction.Trends);
+                } else if (frames%144==0) form.Command(CardAction.Compact);
+                if (frames%144==72 || frames%144==84) form.Command(CardAction.Checks);
+                var state=form.PanelState;
+                Check(!form.Visible && handle==form.Handle && state.measure==1 && form.CurrentRange==4,
+                      "stable hidden window and trend selection");
+                Check(state.LastCheck.today==today && state.LastCheck.at==s.updated &&
+                      state.history.Count==Math.Min(5,inDay) &&
+                      (inDay==1 ? !state.LastCheck.change.HasValue : state.LastCheck.change==total),
+                      "native history and day boundary at "+frames);
+                var rate=s.Trend(options.chart,options.chartMeasure);
+                Check(rate!=null && rate.Total()==total-20 && rate.counts[11]==1 &&
+                      s.Trend(4,2).Total()==10 && s.Last.total==total,"live rate at "+frames);
+                using (var bmp=OrbArt.Paint(s,options,new Rectangle(0,0,120,120),Rectangle.Empty,now,true,state)) {
+                    int k=0;
+                    bool changed=false;
+                    for (int y=44;y<66;y++) for (int x=22;x<98;x++) {
+                        int color=bmp.GetPixel(x,y).ToArgb();
+                        changed|=pixels[k]!=color;
+                        pixels[k++]=color;
+                    }
+                    Check(changed,"stale center pixels at "+frames);
+                }
+                frames++;
+            }
+            Check(frames==2016 && days==8,"seven elapsed days spanning eight calendar dates");
+            form.Close();
+        }
+        Console.WriteLine("PASS - 2016 native frames, changing center pixels and seven midnight resets on a single hidden HWND");
+        return 0;
     }
 
     static int RefreshTest() {
@@ -65,6 +127,37 @@ static class OrbTests {
                       form.PanelState.StatusLine(update,update.updated/1000)=="已查 · +480","refresh result after queued scan");
                 form.Command(CardAction.Checks);
                 Check(form.PanelState.checks && form.CompactPanel,"inspect updates in compact panel");
+                form.Command(CardAction.Refresh);
+                do {
+                    update=json.Deserialize<Stats>(Console.ReadLine());
+                    form.Apply(update);
+                } while (update.busy);
+                Check(!update.failed && update.today==480 && !update.rereadCount.HasValue,
+                      "ordinary refresh cannot see an older interior correction");
+                form.Command(CardAction.Reread);
+                do {
+                    update=json.Deserialize<Stats>(Console.ReadLine());
+                    form.Apply(update);
+                } while (update.busy);
+                Check(update.rereadCount==1 && !update.failed && !update.rereading &&
+                      form.CompactPanel && form.PanelState.checks && update.today==505 &&
+                      form.PanelState.LastCheck.change==25,"targeted retry recovered older correction");
+                Check(update.Window(4,1).Total()==505 && update.Window(4,2).Total()==80 &&
+                      update.Window(4).counts[11]==4 && update.Window(0,2).Average()=="16",
+                      "minute, output and counts cross the native pipe");
+                foreach (int interval in new[]{5,0}) {
+                    form.Command(CardAction.Interval);
+                    Check(form.PanelState.intervals && form.PanelState.Bounds(CardAction.Reread).IsEmpty,
+                          "interval selector replaces the reread action");
+                    form.Command(interval==5?CardAction.Seconds5:CardAction.Manual);
+                    do {
+                        update=json.Deserialize<Stats>(Console.ReadLine());
+                        form.Apply(update);
+                    } while (form.PanelState.savingInterval || update.busy);
+                    Check(!form.PanelState.intervals && update.refreshSeconds==interval &&
+                          update.manual==(interval==0) && update.today==505 && form.CompactPanel,
+                          "saved interval without leaving the compact card");
+                }
                 form.Command(CardAction.Checks);
                 Check(update.latest.Length==4 && update.Amount(Options.Latest)==120 && update.Last.fresh==100 &&
                       update.Last.output==20 && update.Last.cached==0,"latest four response details cross the pipe");
@@ -253,11 +346,97 @@ static class OrbTests {
 
     static UsageWindow[] ExampleWindows() {
         return new [] {
-            new UsageWindow {minutes=5,previous=32728,bars=new long[]{0,0,2000,2260,7200,1500,300,2400,5700,980}},
-            new UsageWindow {minutes=15,previous=24480,bars=new long[]{4600,9900,12600,3000,11900,7200,1500,5000,17000,2028,0,4260,8700,2700,6680}},
+            new UsageWindow {minutes=5,previous=32728,bars=new long[]{0,0,2000,2260,2500,1500,2400,3280,4360,4040},
+                netBars=new long[]{0,0,680,920,1850,330,1800,3000,1190,2060},netPrevious=8520,
+                outputBars=new long[]{0,0,160,390,200,120,620,640,650,910},outputPrevious=2810,
+                counts=new int[]{0,0,2,1,3,1,1,2,5,4}},
+            new UsageWindow {minutes=15,previous=24480,bars=new long[]{4600,9900,12600,3000,11900,7200,1500,5000,17000,2028,0,4260,4000,5680,8400},
+                counts=new int[]{2,4,3,3,7,4,1,6,7,1,0,3,4,3,9}},
             new UsageWindow {minutes=60,previous=227000,bars=new long[]{19012,32870,0,1115,26000,58481,15500,3080,5900,42000,32728,22340}},
-            new UsageWindow {minutes=300,previous=580000,bars=new long[]{4000,2000,43200,19000,61000,81000,0,20000,112000,75000,123000,29000,52997,103061,102968}}
+            new UsageWindow {minutes=300,previous=580000,bars=new long[]{4000,2000,43200,19000,61000,81000,0,20000,112000,75000,123000,29000,52997,103061,102968}},
+            new UsageWindow {minutes=1,previous=5680,bars=new long[]{0,1060,1320,0,1980,0,0,2300,0,0,1740,0},
+                netBars=new long[]{0,370,300,0,520,0,0,1400,0,0,660,0},netPrevious=4800,
+                outputBars=new long[]{0,170,220,0,260,0,0,350,0,0,560,0},outputPrevious=1260,
+                counts=new int[]{0,1,2,0,2,0,0,3,0,0,1,0}}
         };
+    }
+
+    static void VerifyTrendModes(string dir, long now, Stats s, string fixture) {
+        s.latest=new [] {new ResponseUsage {at=(now-7)*1000,total=1740,fresh=100,cached=1080,output=560}};
+        var net=s.Window(4,1);
+        var partial=new Stats {updated=now*1000,failed=true,failedFiles=1,partial=true,windows=ExampleWindows()};
+        Check(partial.Trend(4,1).Total()==3250 && partial.Status=="1 份日志未读","warn with partial totals");
+        partial.windows[4].counts=new int[12];
+        Check(partial.Trend(4,1)==null,"no invented zero while incomplete");
+        partial.partial=false;
+        Check(partial.Trend(0,2)==null,"no stale chart on a failed snapshot");
+        Check(net.Total()==3250 && net.previous==4800 && net.Interval(11)=="最近 5秒" &&
+              net.Responses()==" · 9 笔" && net.Responses(7)==" · 3 笔","net one minute, counts and comparison");
+        Check(s.Window(4,2).Total()==1560 && s.Window(4,2).previous==1260 &&
+              s.Window(4,0).Total()==8400 && s.Window(4,0).previous==5680,"separate measures");
+        Check(s.Window(0,2).Average()=="738" && s.Window(1,1)==null && s.Window(4,4)==null,
+              "rate matches the period, no misleading fallback if unavailable");
+        Check(new UsageWindow {minutes=300,bars=new long[]{1}}.CompactRate(false)=="<0.01" &&
+              new UsageWindow {minutes=5,bars=new long[]{0}}.CompactRate(false)=="0","nonzero small rate");
+        string root=Directory.CreateDirectory(Path.Combine(fixture,"rates")).FullName;
+        string prefs=Path.Combine(root,"orb.json");
+        using (var form=new OrbForm(true,root)) {
+            form.Apply(s);
+            form.TogglePanel();
+            form.Command(CardAction.Month);
+            form.Command(CardAction.Trends);
+            form.Command(CardAction.Minute);
+            form.Command(CardAction.ChartNet);
+            form.Command(CardAction.ShowRate);
+            var rate=Options.Load(prefs);
+            Check(rate.chart==4 && rate.chartRate && rate.chartMeasure==1 && rate.metric==2 &&
+                  rate.ChartLabel()=="1m 去缓存/分","save net rate without destroying the center metric");
+            form.Command(CardAction.Five);
+            form.Command(CardAction.ChartOutput);
+            Check(Options.Load(prefs).ChartLabel()==rate.ChartLabel(),"browsing leaves pinned rate intact");
+            form.Command(CardAction.Compact);
+            form.Command(CardAction.ShowChart);
+            Check(Options.Load(prefs).ChartLabel()==rate.ChartLabel(),"compact ignores covered chart controls");
+            form.Command(CardAction.RecentFive);
+            Check(!form.CompactPanel && form.CurrentTab==CardAction.Trends && form.CurrentRange==4 &&
+                  form.PanelState.measure==1 && Options.Load(prefs).chartRate,"compact returns to the exact pinned trend");
+            form.Command(CardAction.ShowChart);
+            Check(!Options.Load(prefs).chartRate && Options.Load(prefs).chart==4,"switch rate to amount");
+            form.Command(CardAction.ShowChart);
+            Check(Options.Load(prefs).chart==-1 && Options.Load(prefs).metric==2,"restore month from pinned trend");
+            form.Command(CardAction.ShowRate);
+            form.Close();
+        }
+        using (var reopened=new OrbForm(true,root)) {
+            Check(reopened.CurrentRange==4 && reopened.PanelState.measure==1,"restored trend in new orb");
+        }
+        foreach (bool compact in new[]{false,true}) {
+            var ui=new CardState {tab=CardAction.Trends,range=compact?0:4,measure=compact?2:1,
+                                  bar=compact?-1:7,compact=compact};
+            var cfg=new Options {chart=ui.range,chartMeasure=ui.measure,chartRate=true,compact=compact,shape=compact?2:1};
+            var area=new Rectangle(0,0,600,ui.Height*2);
+            var face=new Rectangle(new Point(600,ui.Height-(compact?50:120)),cfg.Footprint(2));
+            using (var bitmap=OrbArt.Paint(s,cfg,face,area,now,true,ui))
+            using (var preview=new Bitmap(bitmap.Width+64,bitmap.Height+48))
+            using (var g=Graphics.FromImage(preview)) {
+                g.Clear(Color.FromArgb(239,242,251));
+                g.DrawImageUnscaled(bitmap,32,24);
+                preview.Save(Path.Combine(dir,compact?"orb-rate-small.png":"orb-rate.png"),ImageFormat.Png);
+            }
+            foreach (int size in new[]{0,1,2}) {
+                cfg.size=size;
+                var bounds=new Rectangle(Point.Empty,cfg.Footprint(2));
+                using (var normal=OrbArt.Paint(s,cfg,bounds,Rectangle.Empty,now,true))
+                using (var hover=OrbArt.Paint(s,cfg,bounds,Rectangle.Empty,now,true,new CardState {hovering=true})) {
+                    int different=0;
+                    for (int y=0;y<normal.Height;y+=2)
+                        for (int x=0;x<normal.Width;x+=2)
+                            if (normal.GetPixel(x,y)!=hover.GetPixel(x,y)) different++;
+                    Check(different>50,"exact trend hover is visible on round and strip at all sizes");
+                }
+            }
+        }
+        s.latest=null;
     }
 
     static void VerifyComparison(string dir, long now, Stats s, MeterDetail live, MeterDetail previous) {
@@ -434,6 +613,20 @@ static class OrbTests {
             var face=new Rectangle(disc.X,(area.Height-(strip?100:240))/2,240,strip?100:240);
             Check(ui.Hit(new Point(65,36))==CardAction.Checks && ui.Hit(new Point(88,62))==CardAction.None &&
                   ui.Bucket(new Point(70,148))<0,"inspection covers prior controls");
+            Check(ui.Hit(new Point(241,90))==CardAction.Reread && ui.Hit(new Point(230,61))==CardAction.Interval,
+                  "compact and detailed recovery controls");
+            ui.intervals=true;
+            Check(ui.Hit(new Point(241,90))==CardAction.Seconds30 && ui.Hit(new Point(225,128))==CardAction.Manual,
+                  "interval choices replace recovery controls");
+            if (strip) {
+                using (var preview=OrbArt.Paint(s,cfg,face,area,now,true,ui))
+                    preview.Save(Path.Combine(dir,"orb-interval.png"),ImageFormat.Png);
+            }
+            ui.savingInterval=true;
+            ui.Observe(new Stats {intervalReply="write"});
+            Check(ui.intervals && !ui.savingInterval && ui.intervalError!=null,"failed setting is retryable");
+            ui.Observe(new Stats {intervalReply="ok"});
+            Check(!ui.intervals && ui.intervalError==null,"success returns to check history");
             using (var bitmap=OrbArt.Paint(s,cfg,face,area,now,true,ui))
             using (var preview=new Bitmap(bitmap.Width+64,bitmap.Height+48))
             using (var g=Graphics.FromImage(preview)) {
@@ -495,8 +688,15 @@ static class OrbTests {
         Check(options.Save(file),"save");
         options = Options.Load(file);
         Check(options.x==-420 && options.y==66 && options.metric==2 && options.size==0 && !options.pinned,"read");
-        File.WriteAllText(file,"{\"size\":100,\"metric\":-1,\"zoom\":9,\"chart\":4}");
-        Check(Options.Load(file).size==1 && Options.Load(file).CardScale==1 && Options.Load(file).chart==-1,"bad size, zoom or range");
+        File.WriteAllText(file,"{\"size\":100,\"metric\":-1,\"zoom\":9,\"chart\":5,\"chartMeasure\":3}");
+        Check(Options.Load(file).size==1 && Options.Load(file).CardScale==1 && Options.Load(file).chart==-1 &&
+              Options.Load(file).chartMeasure==0,"bad size, zoom, range or measure");
+        for (int i=0;i<4;i++) {
+            File.WriteAllText(file,"{\"chart\":"+i+"}");
+            var prior=Options.Load(file);
+            Check(prior.chart==i && !prior.chartRate && prior.chartMeasure==0 &&
+                  UsageWindow.Minutes[prior.chart]==new [] {5,15,60,300}[i],"preserve all legacy ranges");
+        }
         File.WriteAllText(file,"{\"size\":2,\"metric\":1,\"pinned\":false,\"x\":42,\"y\":120}");
         var old=Options.Load(file);
         Check(!old.Strip && !old.remaining && old.follow && old.showChange && old.exactOnHover && old.Alpha(false)==255 && old.metric==1 &&
@@ -526,6 +726,8 @@ static class OrbTests {
             var large=Options.Load(Path.Combine(fixture,"orb.json"));
             Check(large.CardScale==1.30f && large.Footprint(1)==saved.Footprint(1),"independent panel zoom");
             ((ToolStripMenuItem)items[10]).DropDownItems[1].PerformClick();
+            Check(Options.Load(Path.Combine(fixture,"orb.json")).chart==4 && form.CurrentRange==4,"select one minute from menu");
+            ((ToolStripMenuItem)items[10]).DropDownItems[2].PerformClick();
             Check(Options.Load(Path.Combine(fixture,"orb.json")).chart==0 && form.CurrentRange==0,"select five minutes from menu");
             ((ToolStripMenuItem)items[3]).DropDownItems[1].PerformClick();
             var reset=Options.Load(Path.Combine(fixture,"orb.json"));
@@ -745,7 +947,7 @@ static class OrbTests {
         ui.tab=CardAction.Details;
         Check(ui.Hit(new Point(220,96))==CardAction.None,"no controls over daily detail");
         ui.tab=CardAction.Trends;
-        for (int j=0;j<4;j++) {
+        for (int j=0;j<5;j++) {
             ui.range=j;
             int count=UsageWindow.Counts[j];
             for (int n=0;n<count;n++) {
@@ -789,6 +991,8 @@ static class OrbTests {
                   "compact placement anchored and visible");
             Check(a.card.IsEmpty && !b.card.IsEmpty,"hover");
             for (int i=1;i<CardState.Buttons.Length;i++) {
+                ui.checks=i>=(int)CardAction.Reread && i<=(int)CardAction.Manual;
+                ui.intervals=i>=(int)CardAction.Seconds5 && i<=(int)CardAction.Manual;
                 ui.tasks=ui.taskReady=i>=(int)CardAction.OlderTask && i<=(int)CardAction.ComparePace;
                 ui.starts=new long[]{3000,2000,1000};
                 ui.taskStart=ui.tasks?2000:0;
@@ -866,6 +1070,7 @@ static class OrbTests {
         Check(s.BudgetBalance=="剩余 102,687,464","month balance");
         var card=new Rectangle(0,0,OrbArt.CardW*2,OrbArt.CardH*2);
         var disc=new Rectangle(card.Right,card.Height/2-OrbArt.Side,OrbArt.Side*2,OrbArt.Side*2);
+        VerifyTrendModes(dir,now,s,fixture);
         VerifyChecks(dir,now,disc,card);
         VerifyTasks(dir,now,disc,card);
         ui.tab=CardAction.Overview;
@@ -1082,7 +1287,7 @@ static class OrbTests {
             }
             preview.Save(Path.Combine(dir,"orb-sizes.png"),ImageFormat.Png);
         }
-        Console.WriteLine("PASS - task comparisons, exact hover, response review, visible 2.25B changes, check history, compact and full panel, quota faces, four trends, chart pin/restore, metric shortcuts, tab memory, dual rings, budget, zoom, drag, collapse, menu, docking, timer and DPI");
+        Console.WriteLine("PASS - five trends, net and output rates, compact shortcuts, exact chart hover, pin/restore, task comparisons, response review, visible 2.25B changes, checks, quota faces, dual rings, budget, zoom, drag, collapse, menu, docking, timer and DPI");
         return 0;
     }
 }

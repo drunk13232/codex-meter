@@ -12,7 +12,7 @@ import sys
 import threading
 import time as clock
 
-from parse import hours, log_key, scan_file, header_links, marker
+from parse import hours, log_key, scan_file, header_links, marker, usage_matches
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS files(
@@ -144,7 +144,7 @@ class Index:
         self.probe_cursor = 0
 
     def _probes(self, unchanged):
-        # At most 24 KiB of log reads per poll. Check the most recent writers
+        # At most 72 KiB of log reads per poll. Check the most recent writers
         # every time and rotate through the rest, including old open sessions.
         recent = nlargest(8, unchanged, key=lambda key: unchanged[key][2])
         yield from recent
@@ -157,40 +157,40 @@ class Index:
         for i in range(count):
             yield others[(start+i) % len(others)]
 
-    def start(self, full=False, background=True):
+    def start(self, full=False, background=True, *, reread=False):
         """True if started, False if busy, None if no worker could be started."""
         if not self.lock.acquire(False):
             return False
-        self.status.update(busy=True, error="", changed=0, seconds=0,
+        self.status.update(busy=True, error="", changed=0, seconds=0, rereading=reread, rereadCount=None,
                            started=round(time()*1000), startFailed=False)
         if background:
             try:
-                threading.Thread(target=self._run, args=(full,), daemon=True).start()
+                threading.Thread(target=self._run, args=(full,reread), daemon=True).start()
             except (OSError, RuntimeError, MemoryError):
                 # No worker exists to run the normal cleanup. Do not strand
                 # later polls, manual refresh or server shutdown behind this lock.
-                self.status.update(busy=False,startFailed=True,error="无法启动日志检查，请稍后重试。")
+                self.status.update(busy=False,rereading=False,startFailed=True,error="无法启动日志检查，请稍后重试。")
                 self.lock.release()
                 return None
         else:
-            self._run(full)
+            self._run(full,reread)
         return True
 
-    def _run(self, full):
+    def _run(self, full, reread):
         try:
             with closing(connect(self.db)) as c:
                 c.execute("PRAGMA synchronous=NORMAL")
-                self._sync(c, full)
+                self._sync(c, full, reread)
         except Exception as exc:
             self.status["error"] = "索引未完成 · " + type(exc).__name__ + " · " + str(exc)[:180]
             if sys.stderr:
                 import traceback
                 traceback.print_exc()
         finally:
-            self.status["busy"] = False
+            self.status.update(busy=False, rereading=False)
             self.lock.release()
 
-    def _sync(self, c, full):
+    def _sync(self, c, full, reread):
         started = monotonic()
         found, duplicates, failures = discover(self.root)
         # Avoid copying the serialized parser state of every unchanged file on
@@ -201,10 +201,16 @@ class Index:
             self.status["error"] = "部分目录或日志无法读取，已保留上次索引。"
         if not found and not (self.root / "sessions").is_dir():
             self.status["error"] = "未找到 Codex 会话目录，请检查 CODEX_HOME。"
+        # An explicit retry bypasses both the stat shortcut and the append
+        # checkpoint for up to three recent, nonempty uncompressed logs.
+        forced = set()
+        if reread:
+            plain = (k for k,(f,size,_) in found.items() if size and f.suffix==".jsonl")
+            forced = set(nlargest(3, plain, key=lambda k: (found[k][2], k)))
         todo, unchanged = {}, {}
         for key, (f, size, mtime) in found.items():
             old = existing.get(key)
-            if not full and old and not old["error"] and (
+            if not full and key not in forced and old and not old["error"] and (
                 old["path"], old["size"], old["mtime"]) == (str(f), size, mtime):
                 if size and f.suffix == ".jsonl":
                     unchanged[key] = (f, size, mtime, old)
@@ -212,12 +218,13 @@ class Index:
             todo[key] = (f, size, mtime, old)
         for key in self._probes(unchanged):
             f, size, _, old = unchanged[key]
-            expected, = c.execute("""SELECT CASE WHEN json_extract(state,'$.offset')=size
-                THEN json_extract(state,'$.mark') ELSE json_extract(state,'$.tail_mark') END
+            expected, probe = c.execute("""SELECT CASE WHEN json_extract(state,'$.offset')=size
+                THEN json_extract(state,'$.mark') ELSE json_extract(state,'$.tail_mark') END,
+                json_extract(state,'$.usage_probe')
                 FROM files WHERE fid=?""", (old["fid"],)).fetchone()
             try:
                 with f.open("rb", buffering=0) as stream:
-                    if marker(stream, size) != expected:
+                    if marker(stream, size) != expected or (probe and not usage_matches(stream, json.loads(probe), size)):
                         todo[key] = unchanged[key]
             except OSError:
                 self.status["error"] = "部分日志无法核对，已保留上次索引。"
@@ -245,7 +252,7 @@ class Index:
                 if key is not None:
                     f, size, stamp, old = todo[key]
                     prior = None
-                    if (old and not full and f.suffix == ".jsonl" and old["path"] == str(f)
+                    if (old and not full and key not in forced and f.suffix == ".jsonl" and old["path"] == str(f)
                             and old["size"] is not None and size > old["size"]):
                         prior = c.execute("SELECT size,state FROM files WHERE fid=?", (old["fid"],)).fetchone()
                     pending[pool.submit(scan_file, (f,size,stamp,prior),self.cancel)] = key
@@ -260,15 +267,29 @@ class Index:
                     key = pending.pop(job)
                     submit()
                     item = todo[key]
+                    error = None
                     try:
                         result = job.result()
                     except Exception as exc:
+                        error = type(exc).__name__
+                    else:
+                        # A malformed row can fail only when binding values to
+                        # SQLite, after old rows were removed. Keep that file's
+                        # last good rows and still commit other writers' data.
+                        if not c.in_transaction:
+                            c.execute("BEGIN")
+                        c.execute("SAVEPOINT one_log")
+                        try:
+                            save(c, key, item, result, self.root)
+                        except (UnicodeError, OverflowError, sqlite3.DataError, sqlite3.IntegrityError) as exc:
+                            c.execute("ROLLBACK TO one_log")
+                            error = type(exc).__name__
+                        c.execute("RELEASE one_log")
+                    if error:
                         st["failed"] += 1
                         c.execute("""INSERT INTO files(name,path,state,count,error) VALUES(?,?,'{}',0,?)
                             ON CONFLICT(name) DO UPDATE SET error=excluded.error""",
-                            (key, str(item[0]), type(exc).__name__))
-                    else:
-                        save(c, key, item, result, self.root)
+                            (key, str(item[0]), error))
                     st["done"] += 1
                     st["changed"] += 1
                     if monotonic()-last_commit > 0.8 or not pending or st["changed"] == 1:
@@ -279,7 +300,8 @@ class Index:
             finally:
                 pool.shutdown(wait=False, cancel_futures=True)
         self._migrate_links(c)
-        st.update(updated=round(time()*1000), seconds=round(monotonic()-started, 2))
+        st.update(updated=round(time()*1000), seconds=round(monotonic()-started, 2),
+                  rereadCount=len(forced) if reread and not st["failed"] and not st["error"] else None)
 
     def _migrate_links(self, c):
         legacy = c.execute("""SELECT fid,path FROM files WHERE

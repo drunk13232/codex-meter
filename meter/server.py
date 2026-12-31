@@ -20,12 +20,12 @@ import webbrowser
 from urllib.parse import urlsplit, parse_qs
 
 from indexer import home, data_dir, Index, database
-from report import overview, detail, load_prefs, store_prefs, report_edges
+from report import overview, detail, load_prefs, store_prefs, report_edges, REFRESH_INTERVALS
 from activity import Measurements, activity, now_ms
 from ranking import Ranking
 from orb import OrbHost
 
-APP_VERSION = "1.18.0"
+APP_VERSION = "1.19.0"
 ASSETS = {"/":"index.html", "/app.js":"app.js", "/stats.js":"stats.js", "/trace.js":"trace.js", "/live.js":"live.js",
           "/measure.js":"measure.js","/digest.js":"digest.js","/poster.js":"poster.js","/reports.js":"reports.js",
           "/ranking.js":"ranking.js",
@@ -65,6 +65,7 @@ class Dashboard(ThreadingHTTPServer):
         self.timers = Measurements(self.index.db)
         self.timer_lock = threading.Lock()
         self.sync_queued = False
+        self.reread_queued = False
         self.secret = secret or secrets.token_urlsafe(32)
         self.instance = secrets.token_hex(16)
         self.restarting = threading.Event()
@@ -87,9 +88,35 @@ class Dashboard(ThreadingHTTPServer):
         self.host = "127.0.0.1:%d" % self.server_port
         self.url = "http://"+self.host+"/#"+self.secret
 
-    def queue_sync(self):
+    def queue_sync(self, *, reread=False):
         with self.writes:
+            if reread and self.index.status.get("rereading"):
+                return
             self.sync_queued = True
+            self.reread_queued |= reread
+
+    def update_prefs(self, changes):
+        # A theme change in a background panel must not undo an interval
+        # selected in the orb since that panel's last poll (and vice versa).
+        if not isinstance(changes, dict):
+            raise ValueError("设置格式不正确")
+        with self.writes, self.lock:
+            self.prefs = store_prefs(self.data, {**self.prefs, **changes})
+            return self.prefs
+
+    def set_interval(self, previous, seconds):
+        with self.writes:
+            if (self.restarting.is_set() or previous!=self.prefs["refresh"] or
+                    seconds not in REFRESH_INTERVALS):
+                return "changed"
+            if seconds!=previous:
+                try:
+                    self.update_prefs(dict(refresh=seconds))
+                except (OSError, ValueError):
+                    return "write"
+                if seconds:
+                    self.queue_sync()
+            return "ok"
 
     def sync(self, full=False):
         with self.writes:
@@ -97,12 +124,13 @@ class Dashboard(ThreadingHTTPServer):
                 return False
             # Merge any number of clicks during a scan into a single follow-up.
             # Rebuilds are explicit and never deferred.
-            started = self.index.start(full)
+            started = self.index.start(full, reread=self.reread_queued)
             if started is False:
                 if not full:
                     self.sync_queued = True
                 return False
             self.sync_queued = False
+            self.reread_queued = False
             self.last_sync = time.monotonic()
             return started
 
@@ -271,11 +299,11 @@ class Handler(BaseHTTPRequestHandler):
                     result = s.ranking.read(body)
                     return self.send(gzip.compress(encode(result),compresslevel=2),zipped=True)
                 if url.path == "/api/settings":
-                    with s.writes, s.lock:
+                    with s.writes:
                         if s.restarting.is_set():
                             return self.send({"error":"正在重启，请稍后重试。"},409)
-                        s.prefs = store_prefs(s.data,body)
-                    return self.send(s.prefs)
+                        result = s.update_prefs(body)
+                    return self.send(result)
                 if url.path == "/api/sync":
                     full = body.get("full") is True
                     started = s.sync(full)

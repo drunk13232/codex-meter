@@ -1,4 +1,5 @@
 """Windows integration test for a bundled orb with no browser clients."""
+import argparse
 from datetime import datetime
 from contextlib import closing
 import gzip
@@ -9,15 +10,15 @@ import re
 import secrets
 import sqlite3
 import subprocess
-import sys
 import tempfile
 import time
 from urllib.request import Request, build_opener, ProxyHandler
 
 
-def soak(data, current, api, instance):
-    """Ten wall-clock minutes without HTTP traffic. Read the index independently."""
-    # Start at a daily total large enough to mask all 100 updates at 2.25B.
+def soak(data, current, api, instance, minutes):
+    """Wall-clock test without HTTP traffic. Read the index independently."""
+    # Start at a daily total large enough to mask thousands of updates at 2.25B.
+    steps=minutes*10
     base=2_250_000_000
     prior=dict(type="token_usage_record",timestamp=datetime.now().astimezone().isoformat(),
                payload=dict(response_id="large",model="demo",usage=dict(input_tokens=base)))
@@ -36,13 +37,20 @@ def soak(data, current, api, instance):
     db=next(data.glob("*.sqlite3"))
     begin=time.monotonic()
     delays=[]
-    print("Soak started: open writer, 5 s auto refresh, hidden native orb, no dashboard requests",flush=True)
+    print(f"Soak started: {minutes} min, open writer, 5 s auto refresh, hidden native orb, no dashboard requests",flush=True)
+    stamps=[]
     with current.open("ab",buffering=0) as writer, closing(sqlite3.connect(db.as_uri()+"?mode=ro",uri=True)) as reader:
-        for i in range(1,101):
+        for i in range(1,steps+1):
             time.sleep(max(0,begin+(i-1)*6-time.monotonic()))
-            event=dict(type="token_usage_record",timestamp=datetime.now().astimezone().isoformat(),
+            now=datetime.now().astimezone()
+            stamps.append(int(now.timestamp()*1000))
+            # Every tenth response has a fresh ID but repeats the preceding
+            # thread checkpoint. A following cumulative event is not a new bill.
+            amount=dict(input_tokens=100,cached_input_tokens=40,output_tokens=20,total_tokens=120)
+            counter=dict(total_tokens=260+120*(i-int(i%10==0)))
+            event=dict(type="token_usage_record",timestamp=now.isoformat(),
                        payload=dict(response_id="steady-"+str(i),model="demo",thread_id="abc",
-                                    usage=dict(input_tokens=100,output_tokens=20,total_tokens=120)))
+                                    usage=amount,thread_token_usage=counter))
             # Half of the writes put the type after the payload, outside the
             # old fixed-prefix filter. All writes arrive in two pieces.
             row=(json.dumps(event,sort_keys=i%2==0)+"\n").encode()
@@ -50,29 +58,50 @@ def soak(data, current, api, instance):
                 assert row.index(b'"token_usage_record"')>160
             writer.write(row[:60])
             time.sleep(.15)
-            writer.write(row[60:])
+            paired=dict(type="event_msg",timestamp=now.isoformat(),payload=dict(type="token_count",
+                        info=dict(last_token_usage=amount,total_token_usage=counter)))
+            tail=row[60:]+(json.dumps(paired)+"\n").encode()
+            if i%5==0:
+                tail+=b'{"type":"response_item","payload":"'+b"x"*3500+b'"}\n'
+            writer.write(tail)
             sent=time.monotonic()
             while True:
-                seen=reader.execute("SELECT count(*),sum(total) FROM events").fetchone()
+                seen=reader.execute("SELECT count(*),sum(total),sum(cache) FROM events").fetchone()
                 delay=time.monotonic()-sent
-                if seen==(3+i,base+260+120*i):
+                if seen==(3+i,base+260+120*i,90+40*i):
                     break
-                assert delay<13 and seen==(2+i,base+260+120*(i-1)),(i,seen,delay)
+                assert delay<13 and seen==(2+i,base+260+120*(i-1),90+40*(i-1)),(i,seen,delay)
                 time.sleep(.2)
             delays.append(delay)
-            if i%20==0:
-                print(f"  {i}/100 updates, elapsed {time.monotonic()-begin:.1f}s, max delay {max(delays):.2f}s",flush=True)
-        time.sleep(max(0,begin+600-time.monotonic()))
+            if i%20==0 or i==steps:
+                print(f"  {i}/{steps} updates, elapsed {time.monotonic()-begin:.1f}s, max delay {max(delays):.2f}s",flush=True)
+        time.sleep(max(0,begin+minutes*60-time.monotonic()))
         state=api("status")
         assert state["orb"]["active"] and state["instance"]==instance
         assert not state["error"] and not state["failed"] and state["timers"][0]==[started,0]
-        assert sum(r[7] for r in api("data")["rows"])==base+12260
+        assert sum(r[7] for r in api("data")["rows"])==base+260+steps*120
         live=api("live?window="+str(started)+"&version="+str(state["version"]))
-        assert sum(r[7] for r in live["rows"])==12000
-    print(f"PASS - {time.monotonic()-begin:.1f}s, 100 appends, 12000 new tokens, max delay {max(delays):.2f}s",flush=True)
+        assert sum(r[7] for r in live["rows"])==steps*120
+        for span in (5,15,60):
+            if minutes<=span:
+                continue
+            window=api("live?window=m"+str(span)+"&version="+str(state["version"]))
+            n=sum(window["start"]<=t<window["end"] for t in stamps)
+            assert 0<n<steps and sum(r[7] for r in window["rows"])==n*120
+            print(f"  Last {span} min: {n}/{steps} records, {n*120} tokens",flush=True)
+    print(f"PASS - {time.monotonic()-begin:.1f}s, {steps} appends, {steps*120} new tokens, "
+          f"max delay {max(delays):.2f}s, p95 {sorted(delays)[(len(delays)*95-1)//100]:.2f}s",flush=True)
 
 
 def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument("--soak",type=int,nargs="?",const=10,metavar="MINUTES",
+                        help="keep writing for this many real minutes (default 10)")
+    parser.add_argument("--rate-face",action="store_true",
+                        help="keep the one-minute uncached rate pinned while the timer runs")
+    args=parser.parse_args()
+    if args.soak is not None and args.soak<1:
+        parser.error("soak minutes must be positive")
     root = Path(__file__).resolve().parents[1]
     exe = (root / os.environ.get("METER_TEST_EXE", "Codex Meter.exe")).resolve()
     build = (root / "build").resolve()
@@ -88,6 +117,8 @@ def main():
         current.write_bytes(b"{}\n")
         (data/"settings.json").write_text('{"refresh":5}', encoding="ascii")
         dock = dict(metric=6,chart=3,compact=True,shape=0,edge=1,opacity=1,remaining=True,x=900,y=100)
+        if args.rate_face:
+            dock.update(chart=4,chartRate=True,chartMeasure=1,follow=False)
         (data/"orb.json").write_text(json.dumps(dock), encoding="ascii")
         child = subprocess.Popen([str(exe), "--headless"], cwd=root,
             env=dict(os.environ, METER_DATA=tmp, CODEX_HOME=str(home)),
@@ -118,7 +149,7 @@ def main():
             orb = api("orb",action="open",marker=secrets.token_hex(16))
             assert orb["active"] and not orb["minimized"]
             original=api("status")
-            assert marker.with_suffix(".version").read_text("ascii")=="1.18.0"
+            assert marker.with_suffix(".version").read_text("ascii")=="1.19.0"
             instance=original["instance"]
             seen={instance}
             for _ in range(2):
@@ -141,7 +172,8 @@ def main():
                 creationflags=subprocess.CREATE_NO_WINDOW)
             assert second.returncode==0 and api("status")["instance"]==instance
             print("PASS - two service restarts, same endpoint, saved prefs, live timer, restored orb and single instance",flush=True)
-            print("Hidden orb active with saved five-hour chart strip, no dashboard requests for 35 seconds",flush=True)
+            mode="one-minute uncached rate" if args.rate_face else "five-hour chart"
+            print(f"Hidden orb active with saved {mode} strip, no dashboard requests for 35 seconds",flush=True)
             time.sleep(3)
             amount = dict(input_tokens=120,cached_input_tokens=45,output_tokens=10,total_tokens=130)
             row = dict(type="token_usage_record",timestamp=datetime.now().astimezone().isoformat(),
@@ -199,8 +231,8 @@ def main():
                 assert check["instance"]==instance and sum(r[7] for r in api("data")["rows"])==expected
             print("PASS - same size, same mtime, manual scan corrected 260 -> 270 -> 260",flush=True)
             print("PASS - orb kept service alive, open writer automatic 130 then manual 260 twice, same service",flush=True)
-            if "--soak" in sys.argv:
-                soak(data,current,api,instance)
+            if args.soak:
+                soak(data,current,api,instance,args.soak)
         finally:
             if child.poll() is None:
                 api("orb",action="close")

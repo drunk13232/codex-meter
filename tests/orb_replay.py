@@ -1,9 +1,12 @@
 """Replay a week of log appends on a simulated clock, including a year change."""
 from collections import deque
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 import io
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 from threading import Event
@@ -14,6 +17,27 @@ ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/"meter"))
 from indexer import Index
 from orb import OrbHost
+
+
+@contextmanager
+def native_reader(build, data):
+    """Optionally replay the exact pipe payloads in one hidden native form."""
+    if "--native" not in sys.argv:
+        yield None
+        return
+    with subprocess.Popen([str(build/"OrbTests.exe"),"--replay-test"],stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
+                          creationflags=subprocess.CREATE_NO_WINDOW,
+                          env=dict(os.environ,METER_DATA=str(data))) as proc:
+        try:
+            yield proc.stdin
+            output,_=proc.communicate(timeout=30)
+            print(output.decode(errors="replace").strip())
+            assert proc.returncode==0 and b"PASS" in output
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
 
 
 def main():
@@ -77,8 +101,12 @@ def main():
                 frame=json.loads(raw)
                 assert not frame["failed"] and frame["today"]==today and frame["month"]==month
                 expected=list(usage)
-                for window,span in zip(frame["windows"],(1,3,12,60),strict=True):
+                for window,span in zip(frame["windows"],(1,3,12,60,1),strict=True):
                     assert sum(window["bars"])==sum(expected[-span:])
+                    n=min(len(expected),span)
+                    assert sum(window["netBars"])==sum(expected[-span:])-20*n
+                    assert sum(window["outputBars"])==10*n
+                    assert sum(window["counts"])==n
                 assert [r["total"] for r in frame["latest"]]==expected[-5:][::-1]
                 live=totals[split:] if frames>=split else totals
                 assert frame["meterTotal"]==sum(live)
@@ -102,12 +130,16 @@ def main():
                     assert detail["output"]==10*n and detail["peak"]==max(task)
                 else:
                     assert "meterDetail" not in frame and "meterStarts" not in frame
+                if native is not None:
+                    native.write(raw)
+                    native.flush()
                 frames+=1
                 if frames%288==0:
                     print(f"Day {frames//288} of 7: {frames} simulated frames",flush=True)
                 return len(raw)
 
-        with log.open("ab",buffering=0) as writer, patch("orb.now_ms",side_effect=lambda:stamp):
+        with native_reader(build,data) as native, log.open("ab",buffering=0) as writer, \
+             patch("orb.now_ms",side_effect=lambda:stamp):
             # Use the regular pipe handler. Collect no actual log or account data.
             class Commands(io.BytesIO):
                 def __iter__(self):
@@ -115,7 +147,7 @@ def main():
             child=host.child=SimpleNamespace(stdout=Commands(),stdin=Receiver())
             host._serve(child,"f"*32,Event(),{})
         assert frames==periods
-        print("PASS - 2016 simulated frames, calendar resets, live task deltas, comparison, history, four rolling windows and last five responses")
+        print("PASS - 2016 simulated frames, calendar resets, live task deltas, comparison, history, five rolling windows, three measures and last five responses")
 
 
 if __name__=="__main__":

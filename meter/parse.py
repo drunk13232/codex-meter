@@ -11,7 +11,7 @@ MAX_ROW = 8 * BLOCK
 UUID = re.compile(r"([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$", re.I)
 FIELDS = ("input_tokens", "cached_input_tokens", "output_tokens",
           "reasoning_output_tokens", "total_tokens", "cache_write_input_tokens")
-READER_VERSION = 2
+READER_VERSION = 3
 # Only use a short prefix to recognize an unambiguous outer type. In other
 # key orders a large payload can precede the type, even on valid usage rows.
 ROW_HEADER = re.compile(rb'\s*\{\s*(?:"timestamp"\s*:\s*"[^"\\]*"\s*,\s*)?"type"\s*:\s*"(\w+)"')
@@ -42,8 +42,37 @@ def marker(source, offset):
     return h.hexdigest()
 
 
+def usage_sample(line, start):
+    """Fingerprint the last counted response, even behind a long tool result."""
+    line = line.removesuffix(b"\r")
+    length = len(line)
+    sample = line if length <= 4096 else line[:2048] + line[-2048:]
+    return [start, length, blake2s(sample, digest_size=16).hexdigest()]
+
+
+def usage_matches(source, probe, size):
+    if not probe:
+        return True
+    start, length, expected = probe
+    # The existing end marker already covers a short response at either end.
+    if start >= size - 1024 or start + length <= 1024:
+        return True
+    source.seek(start)
+    if length <= 4096:
+        sample = source.read(length)
+    else:
+        sample = source.read(2048)
+        source.seek(start + length - 2048)
+        sample += source.read(2048)
+    return blake2s(sample, digest_size=16).hexdigest() == expected
+
+
 def clean(value, n=250):
-    return value.strip()[:n] if isinstance(value, str) else ""
+    if not isinstance(value, str):
+        return ""
+    # JSON permits escaped, unpaired UTF-16 surrogates. They cannot be
+    # written to SQLite as TEXT and must not abort scans of other logs.
+    return value.strip()[:n].encode("utf-8", "replace").decode("utf-8")
 
 
 def lineage(meta):
@@ -167,14 +196,23 @@ def consume(row, state, entries, ordinal):
         state.setdefault("limits", {})[snap["id"]] = snap
     if info is None:
         return
+    same_total = current is not None and prev is not None and current[4] == prev[4]
+    identified = record and isinstance(p.get("response_id"), str) and bool(p["response_id"].strip())
     if record and p.get("response_id"):
-        ident = blake2s(str(p["response_id"]).encode(),digest_size=12).hexdigest()
-        if state.get("response") == ident:
+        ident = blake2s(str(p["response_id"]).encode("utf-8", "surrogatepass"),digest_size=12).hexdigest()
+        prior_id = state.get("response")
+        # A writer can emit new, individually identified responses while
+        # the thread checkpoint stands still. Still reject replayed IDs.
+        if prior_id == ident or (same_total and ident in state.get("plateau", ())):
             state[channel] = prev
             state["repeat"] += 1
             return
+        if same_total and prior_id:
+            state["plateau"] = (state.get("plateau", []) + [prior_id])[-32:]
+        else:
+            state.pop("plateau", None)
         state["response"] = ident
-    if not record and type(info.get("model_context_window")) is int:
+    if not record and type(info.get("model_context_window")) is int and 0 < info["model_context_window"] < 10**15:
         state["window"] = info["model_context_window"]
     if not record and (pending := state.pop("pending",None)):
         if (last and last == pending[0]) or (current and current == pending[1]):
@@ -182,7 +220,7 @@ def consume(row, state, entries, ordinal):
             if entries and state.get("window"):
                 entries[-1] = (*entries[-1][:-1],state["window"])
             return
-    if current is not None and prev is not None and current[4] == prev[4]:
+    if same_total and not (identified and last and last[4]):
         state["repeat"] += 1
         return
     if current is not None and prev is not None and current[4] < prev[4]:
@@ -272,7 +310,8 @@ def scan_file(item, cancel=None):
             # On the first append after an upgrade, recover usage skipped by
             # the older filter. Leave inactive logs alone until a rebuild.
             if (old.get("reader")==READER_VERSION and old["offset"] and
-                    marker(raw, old["offset"]) == old.get("mark")):
+                    marker(raw, old["offset"]) == old.get("mark") and
+                    usage_matches(raw, old.get("usage_probe"), old["offset"])):
                 if old.get("complete"):
                     append, state = True, old
                 elif old.pop("accepted_tail",False):
@@ -287,6 +326,7 @@ def scan_file(item, cancel=None):
         stream = zstd.ZstdFile(raw, "rb") if packed else raw
         start = state["offset"]
         state["complete"] = True
+        last_usage = None
         try:
             for line, used, complete in chunks(stream, None if packed else size-start):
                 ordinal = state["lines"]
@@ -312,12 +352,16 @@ def scan_file(item, cancel=None):
                     if len(line) > MAX_ROW:
                         raise ValueError("long record")
                     consume(tail if not complete and not packed else json.loads(line), state, entries, ordinal)
+                    if not packed and entries and entries[-1][0] == ordinal:
+                        last_usage = line, state["offset"] - len(line) - int(complete)
                 except (ValueError, KeyError, TypeError, AttributeError, OverflowError, OSError, RecursionError):
                     state["bad"] += 1
         finally:
             if packed:
                 stream.close()
         if not packed:
+            if last_usage:
+                state["usage_probe"] = usage_sample(*last_usage)
             state["mark"] = marker(raw, state["offset"])
             # Keep the append checkpoint before an incomplete line, but also
             # recognize writers that finish that line in place without growing.
